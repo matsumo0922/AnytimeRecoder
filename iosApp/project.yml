@@ -1,0 +1,49 @@
+name: AnytimeRecoder
+options:
+  bundleIdPrefix: me.matsumo
+  developmentLanguage: en
+  deploymentTarget:
+    iOS: "16.0"
+
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_BITCODE: "NO"
+
+packages:
+  AnytimeRecoderShared:
+    path: ../shared
+
+targets:
+  AnytimeRecoder:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: AnytimeRecoder/Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: me.matsumo.recoder
+    info:
+      path: AnytimeRecoder/Info.plist
+      properties:
+        CFBundleDisplayName: AnytimeRecoder
+        CADisableMinimumFrameDurationOnPhone: true
+        UILaunchScreen: {}
+        GADApplicationIdentifier: ca-app-pub-3940256099942544~1458002511
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    dependencies:
+      - package: AnytimeRecoderShared
+        product: AnytimeRecoderShared
+
+schemes:
+  AnytimeRecoder:
+    build:
+      targets:
+        AnytimeRecoder: all
+    run:
+      config: Debug
