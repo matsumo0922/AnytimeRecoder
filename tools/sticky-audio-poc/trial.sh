@@ -12,7 +12,7 @@ command -v adb >/dev/null || die "adb is required"
 case "$1" in
     prepare)
         [[ -z "$(git status --porcelain)" ]] || die "source worktree is dirty"
-        apk="${2:-androidApp/build/outputs/apk/debug/androidApp-debug.apk}"
+        apk="${2:-androidApp/build/outputs/apk/debug/androidApp-universal-debug.apk}"
         [[ -f "$apk" ]] || die "built debug APK is missing"
         output="$(private_root "${POC_HOST_TEMP_ROOT:-${TMPDIR:-/tmp}}")"
         "$SCRIPT_DIR/generate-signal.py" "$output/known-signal.wav"
