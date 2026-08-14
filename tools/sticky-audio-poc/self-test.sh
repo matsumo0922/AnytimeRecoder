@@ -22,28 +22,35 @@ signal="$test_root/signal.wav"
 [[ "$(shasum -a 256 "$signal" | awk '{print $1}')" == f78463d4837a8fff066c05398a344e1897b5a62e3cb7e8780730d5488790dd82 ]]
 events_dir="$test_root/events"; mkdir "$events_dir"
 cat > "$events_dir/events-main.jsonl" <<'EOF'
-{"eventType":"CHUNK_FINALIZED","name":"chunk.wav","mappingStatus":"AVAILABLE","frameAxis":"DELIVERED_PCM_SINCE_RECORDER_START","firstFramePosition":0,"lastFramePositionExclusive":16000,"captureStartNanos":1000000000,"captureEndNanos":2000000000}
+{"eventType":"CHUNK_FINALIZED","name":"chunk.wav","pid":42,"mappingStatus":"AVAILABLE","frameAxis":"DELIVERED_PCM_SINCE_RECORDER_START","firstFramePosition":0,"lastFramePositionExclusive":16000,"captureStartNanos":1000000000,"captureEndNanos":2000000000}
 EOF
 printf '{"eventType":"OLD_PROCESS"}\n{"eventType":' > "$events_dir/events-old-torn.jsonl"
 printf '1\t2\t1200000000\t1300000000\tsignal\n' > "$test_root/emissions.tsv"
-"$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive >/dev/null
-expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav negative
+"$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive 42 >/dev/null
+expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive 43
+expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav negative 42
 printf '{broken}\n{"eventType":"VALID"}\n' > "$events_dir/events-invalid-middle.jsonl"
-expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive
+expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive 42
 rm "$events_dir/events-invalid-middle.jsonl"
 sed 's/AVAILABLE/DISCONTINUOUS/' "$events_dir/events-main.jsonl" > "$events_dir/events-discontinuous.jsonl"
 rm "$events_dir/events-main.jsonl"
-expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive
+expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive 42
 cat > "$test_root/exit-info.txt" <<'EOF'
 ApplicationExitInfo #0:
-  pid=42
-  reason=4
-  description=pid 42 details
+  timestamp=2026-08-14 12:00:00.000 pid=42 realUid=10123 packageUid=10123
+    reason=4 (REASON_CRASH)
 ApplicationExitInfo #1:
-  pid=43
-  reason=6
+  timestamp=2026-08-14 11:00:00.000 pid=43 realUid=10123 packageUid=10123
+    reason=6 (REASON_ANR)
+    description=unrelated free text pid=42
 EOF
 [[ "$("$SCRIPT_DIR/extract-exit-info.py" "$test_root/exit-info.txt" 42 "$test_root/old-pid.txt")" == AVAILABLE ]]
 grep -q 'reason=4' "$test_root/old-pid.txt"
 [[ "$("$SCRIPT_DIR/extract-exit-info.py" "$test_root/exit-info.txt" 99 "$test_root/missing.txt")" == UNAVAILABLE ]]
+summary="$(printf '%s\n' \
+    '{"eventType":"CLIENT_SILENCED","pid":42,"value":true}' \
+    '{"eventType":"FAILURE","pid":42,"stage":"AUDIO_RECORD_START","exception":"java.lang.IllegalStateException"}' | \
+    "$SCRIPT_DIR/summarize-process-events.py" 42)"
+[[ "$(printf '%s' "$summary" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientSilenced"])')" == TRUE ]]
+[[ "$(printf '%s' "$summary" | python3 -c 'import json,sys; print(json.load(sys.stdin)["failureStage"])')" == AUDIO_RECORD_START ]]
 echo "host self-tests passed"

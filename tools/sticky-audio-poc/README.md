@@ -35,6 +35,8 @@ tools/sticky-audio-poc/trial.sh terminate-observe "$trial_root" crash positive
 
 `terminate-observe` は command return ではなく exact old PID の消滅を Start 起点180秒以内に確認してから、固定600秒の観測を開始します。replacement PID は別欄に記録し、Activity を observer として再表示しません。positive mode は protocol interval で信号を出し続け、negative mode は信号を一度も出しません。Service の再生成と `RECORDER_STARTED` は別々に判定します。
 
+最初のreplacement PIDは専用artifactへ固定し、そのPIDの`SERVICE_START(nullIntent=true)`、`RECORDER_STARTED`、`CLIENT_SILENCED`、`FAILURE` stage/exceptionを別々に記録します。`CLIENT_SILENCED`は`TRUE`、`FALSE`、`UNSUPPORTED`、`UNAVAILABLE`、`NOT_OBSERVED`を保持し、`TRUE`は`SERVICE_RESTARTED_CLIENT_SILENCED`に分類します。
+
 `crash`、`am-kill` control、端末 UI の `task-manager-stop`、`force-stop`、`reboot` は別経路です。`signal` と `memory-pressure` は対象端末で明示的に利用できる凍結手順をそれぞれ `POC_SIGNAL_COMMAND` / `POC_MEMORY_PRESSURE_COMMAND` に指定した場合だけ実行します。LMK は3回の凍結手順で理由を証明できなければ `UNVERIFIED` とし、crash や signal を代用しません。各実行可能経路で3回の valid trial を行います。
 
 ## Signal review と negative control
@@ -52,6 +54,8 @@ tools/sticky-audio-poc/trial.sh review "$trial_root" "$trial_root/device/<sessio
 ```
 
 review verdict は `CONFIRMED`、`NOT_CONFIRMED`、`AMBIGUOUS` のいずれかです。exact device sessionを検証後に削除してもhost copyは保持されるため、そのhost copyを `afplay` で再生してから対話入力を受け付けます。verdict、signal ID、WAV name、review time、SHA-256 を同期記録した直後にmanaged raw WAVをすべて削除します。手動 copy、移動、media library / editor import、cloud sync は行いません。親 Issue へ sanitized result を転記した後、残る private trial directoryも明示削除します。
+
+measured reviewは`RESTART_EVIDENCE_READY_FOR_REVIEW`に到達したtrialだけを受け付け、選択したWAVの`CHUNK_FINALIZED` PIDが専用artifactのreplacement PIDと一致することを検証します。preflight WAVやoriginal PIDのWAVはpost-restart verdictに使用できません。
 
 ## Result table template
 

@@ -10,10 +10,11 @@ def fail(message: str) -> None:
     raise SystemExit(f"error: {message}")
 
 
-if len(sys.argv) != 5:
-    fail("usage: analyze-evidence.py EVENTS_DIR EMISSIONS WAV positive|negative")
+if len(sys.argv) != 6 or not sys.argv[5].isdigit():
+    fail("usage: analyze-evidence.py EVENTS_DIR EMISSIONS WAV positive|negative EXPECTED_PID")
 
-events_path, emissions_path, wav_name, mode = sys.argv[1:]
+events_path, emissions_path, wav_name, mode, expected_pid_text = sys.argv[1:]
+expected_pid = int(expected_pid_text)
 if mode not in ("positive", "negative"):
     fail("invalid control mode")
 
@@ -39,6 +40,8 @@ for event_file in event_files:
 if len(matches) != 1:
     fail("finalized WAV event is missing or ambiguous")
 event = matches[0]
+if event.get("pid") != expected_pid:
+    fail("finalized WAV belongs to a different process")
 if event.get("mappingStatus") != "AVAILABLE":
     fail("capture timestamp evidence is unavailable or discontinuous")
 if event.get("frameAxis") != "DELIVERED_PCM_SINCE_RECORDER_START":

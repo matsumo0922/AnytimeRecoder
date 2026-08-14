@@ -44,7 +44,7 @@ capture_exit_info() {
 }
 
 poll_observation() {
-    local now_seconds gap dump pid events candidate_lines
+    local now_seconds gap dump pid events candidate_lines summary
     now_seconds=$SECONDS; gap=$((now_seconds - OBS_LAST_POLL))
     ((gap <= 4)) || { durable_append "$OBS_OUTPUT/result.tsv" "HOST_OBSERVATION_LOST\tgap=$gap"; die "continuous observation was lost"; }
     dump="$(service_dump 2>&1)" || { durable_append "$OBS_OUTPUT/result.tsv" "HOST_OBSERVATION_LOST\tadb"; die "service poll failed"; }
@@ -57,6 +57,10 @@ poll_observation() {
         [[ -n "$candidate_lines" ]] && OBS_SERVICE_RESTART=1
         printf '%s\n' "$events" | grep "\"pid\":$OBS_REPLACEMENT_PID" | grep -q '"eventType":"RECORDER_STARTED"' && OBS_RECORDER_RESTART=1
         printf '%s\n' "$events" | grep "\"pid\":$OBS_REPLACEMENT_PID" | grep -q '"eventType":"CHUNK_FINALIZED"' && OBS_FINALIZED=1
+        summary="$(printf '%s\n' "$events" | "$SCRIPT_DIR/summarize-process-events.py" "$OBS_REPLACEMENT_PID")"
+        OBS_CLIENT_SILENCED="$(printf '%s' "$summary" | json_field clientSilenced)"
+        OBS_FAILURE_STAGE="$(printf '%s' "$summary" | json_field failureStage)"
+        OBS_FAILURE_EXCEPTION="$(printf '%s' "$summary" | json_field failureException)"
     fi
     if [[ "$OBS_MODE" == positive && $SECONDS -ge $OBS_NEXT_EMIT ]]; then
         emit_signal "$OBS_OUTPUT"
@@ -149,7 +153,8 @@ PY
         while read -r event_name; do
             [[ -n "$event_name" ]] && copy_device_file "no_backup/sticky-audio-poc/$session/$event_name" "$preflight_dir/$event_name"
         done < <(device_manifest "$session" | awk '$3 ~ /^events-.*\.jsonl$/ {print $3}')
-        "$SCRIPT_DIR/analyze-evidence.py" "$preflight_dir" "$output/emissions.tsv" "$wav" "$mode"
+        original_pid="$(json_field prePid < "$output/trial-state.json")"
+        "$SCRIPT_DIR/analyze-evidence.py" "$preflight_dir" "$output/emissions.tsv" "$wav" "$mode" "$original_pid"
         afplay "$preflight_dir/$wav"
         verdict="$(prompt_verdict)"
         hash="$(shasum -a 256 "$preflight_dir/$wav" | awk '{print $1}')"
@@ -193,6 +198,7 @@ PY
         observation_start="$(python3 -c 'import time; print(time.monotonic_ns())')"; observation_deadline=$((SECONDS + 600))
         OBS_OUTPUT="$output"; OBS_SESSION="$(json_field sessionId < "$output/trial-state.json")"; OBS_OLD_PID="$old_pid"; OBS_MODE="$mode"
         OBS_LAST_POLL=$SECONDS; OBS_NEXT_EMIT=$SECONDS; OBS_SERVICE_RESTART=0; OBS_RECORDER_RESTART=0; OBS_FINALIZED=0; OBS_REPLACEMENT_PID=""
+        OBS_CLIENT_SILENCED="NOT_OBSERVED"; OBS_FAILURE_STAGE="NOT_OBSERVED"; OBS_FAILURE_EXCEPTION="NOT_OBSERVED"
         mkdir -p "$output/polls"
         while ((SECONDS <= observation_deadline)); do
             poll_observation
@@ -208,10 +214,12 @@ PY
             done
         fi
         capture_exit_info "$output" after-window "$old_pid"
+        durable_append "$output/replacement-pid.txt" "${OBS_REPLACEMENT_PID:-NOT_OBSERVED}"
         durable_append "$output/termination.tsv" "observationStartMonotonicNanos=$observation_start	replacementPid=$OBS_REPLACEMENT_PID"
-        durable_append "$output/result.tsv" "OBSERVED	serviceRestart=$OBS_SERVICE_RESTART	recorderStarted=$OBS_RECORDER_RESTART	finalizedWav=$OBS_FINALIZED	mode=$mode"
+        durable_append "$output/result.tsv" "OBSERVED	serviceRestart=$OBS_SERVICE_RESTART	recorderStarted=$OBS_RECORDER_RESTART	finalizedWav=$OBS_FINALIZED	clientSilenced=$OBS_CLIENT_SILENCED	failureStage=$OBS_FAILURE_STAGE	failureException=$OBS_FAILURE_EXCEPTION	mode=$mode"
         if ((OBS_SERVICE_RESTART == 0)); then outcome="SERVICE_NOT_OBSERVED_WITHIN_WINDOW"
         elif ((OBS_RECORDER_RESTART == 0)); then outcome="SERVICE_RESTARTED_RECORDER_FAILED"
+        elif [[ "$OBS_CLIENT_SILENCED" == TRUE ]]; then outcome="SERVICE_RESTARTED_CLIENT_SILENCED"
         elif ((OBS_FINALIZED == 0)); then outcome="AUDIO_EVIDENCE_NOT_FINALIZED"
         else outcome="RESTART_EVIDENCE_READY_FOR_REVIEW"
         fi
@@ -255,7 +263,11 @@ PY
         assert_managed_root "$output"; canonical_wav="$(cd "$(dirname "$wav")" && pwd -P)/$(basename "$wav")"
         [[ "$canonical_wav" == "$output/device/"* && "$canonical_wav" == *.wav ]] || die "WAV is outside managed capture root"
         session="$(json_field sessionId < "$output/trial-state.json")"
-        "$SCRIPT_DIR/analyze-evidence.py" "$output/device/$session" "$output/emissions.tsv" "$(basename "$wav")" "$mode"
+        awk -F '\t' '$1 == "OUTCOME" && $2 == "RESTART_EVIDENCE_READY_FOR_REVIEW" { found=1 } END { exit !found }' \
+            "$output/result.tsv" || die "trial is not ready for measured review"
+        replacement_pid="$(tail -1 "$output/replacement-pid.txt")"
+        [[ "$replacement_pid" =~ ^[0-9]+$ ]] || die "observed replacement PID is unavailable"
+        "$SCRIPT_DIR/analyze-evidence.py" "$output/device/$session" "$output/emissions.tsv" "$(basename "$wav")" "$mode" "$replacement_pid"
         afplay "$canonical_wav"
         verdict="$(prompt_verdict)"
         durable_append "$output/human-review.tsv" "$(date -u +%FT%TZ)	$mode	$(basename "$wav")	$(shasum -a 256 "$canonical_wav" | awk '{print $1}')	$verdict"

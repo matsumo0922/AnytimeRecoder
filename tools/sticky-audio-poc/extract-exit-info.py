@@ -13,7 +13,7 @@ if len(sys.argv) != 4 or not sys.argv[2].isdigit():
 text = pathlib.Path(sys.argv[1]).read_text()
 blocks = re.split(r"(?=ApplicationExitInfo\s+#\d+:)", text)
 pid = re.escape(sys.argv[2])
-pattern = re.compile(rf"(?m)^\s*pid\s*(?:=|:)\s*{pid}(?:\s|$)")
+pattern = re.compile(rf"(?m)^\s*timestamp=.*?\s+pid={pid}(?:\s|$)")
 matches = [block for block in blocks if pattern.search(block)]
 if len(matches) == 1:
     fd = os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
