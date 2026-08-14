@@ -7,16 +7,16 @@
 ## 2. Audio and device evidence — `feat/sticky-restart-poc`
 
 - [ ] 2.1 Implement no-backup session storage and the synchronized per-process append-only JSON Lines event writer with protocol hash, boot count, wall time, monotonic time, PID, event stage, and critical-event sync
-- [ ] 2.2 Implement fixed `MIC` source and buffer policy, `AudioRecord` capture, ten-second `.wav.part` rotation and finalized `.wav` promotion, partial-chunk handling, persisted deadline / PCM-byte enforcement, and `TIMEBASE_BOOTTIME` frame-position anchors without a manual wake lock
+- [ ] 2.2 Implement fixed `MIC` source and buffer policy, `AudioRecord` capture, ten-second `.wav.part` rotation and finalized `.wav` promotion, partial-chunk handling, strict PCM-byte enforcement, next-execution-opportunity deadline Stop ordering, and `TIMEBASE_BOOTTIME` frame-position anchors without a manual wake lock
 - [ ] 2.3 Record matching `isClientSilenced` state on API 29+ and recent `ApplicationExitInfo` records on API 30+, using `UNSUPPORTED` where the platform cannot provide a value
 - [ ] 2.4 Add test-only `kotlin-test` and focused JVM tests for WAV header finalization, `.wav.part` exclusion, frame-range timestamp mapping, and partial PCM sample handling
 
 ## 3. Repeatable host protocol — `feat/sticky-restart-poc`
 
-- [ ] 3.1 Add a Bash + adb trial tool that creates a mode-0700 canonical host-temp directory outside git / backup paths, parses `protocol.env` as data with an exact allowlist and no shell evaluation, passes typed extras, and records device build, power / screen / adb state, command and exit status, pre / post PID, replacement PID, observer-reopen PID, service dumps, the ten-minute restart deadline, and conditional fifteen-second evidence-finalization grace
+- [ ] 3.1 Add a Bash + adb trial tool that creates a mode-0700 canonical host-temp directory outside git / backup paths, parses `protocol.env` as data with an exact allowlist and no shell evaluation, passes typed extras, verifies clean commit / built APK / installed APK identity, and records device build, package metadata, power / screen / adb state, command and exit status, pre / post PID, replacement PID, observer-reopen PID, service dumps, the 180-second preparation budget, ten-minute restart deadline, and conditional fifteen-second evidence-finalization grace
 - [ ] 3.2 Support separate crash, `am kill` control, Task Manager Stop, force-stop, reboot, and explicitly available signal / memory-pressure procedures without translating command names into observed exit reasons
 - [ ] 3.3 Provide the fixed known-signal WAV asset and record independently timed emission events, audio timestamp anchors, host/device clock correspondence and uncertainty, and continuous adb/process/service poll results; invalidate trials with host-observation gaps
-- [ ] 3.4 Check no-backup free space before each trial, validate canonical session containment, extract artifacts with `adb exec-out run-as` only to the private host-temp directory, quiesce the session, verify the final file names / sizes / hashes, delete only the exact inactive device session, and delete host raw audio immediately after verdict / hash / result recording
+- [ ] 3.4 Check no-backup free space before each trial, validate canonical session containment, extract artifacts with `adb exec-out run-as` only to the private host-temp directory, quiesce the session, verify the final file names / sizes / hashes, delete only the exact inactive device session, and delete tool-managed host raw audio immediately after direct `afplay` verdict / hash / result recording
 - [ ] 3.5 Add human signal review, positive preflight, negative-control, baseline-reset, three-attempt `UNVERIFIED` handling, artifact-pull, torn-final-JSON handling, host retention cleanup, and outcome-classification instructions under `tools/sticky-audio-poc/README.md`
 
 ## 4. Verification and reporting — `feat/sticky-restart-poc`

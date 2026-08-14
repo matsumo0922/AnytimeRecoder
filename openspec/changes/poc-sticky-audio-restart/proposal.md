@@ -12,6 +12,7 @@ GitHub Issue #2 で、ユーザー操作により開始した microphone foregro
 - crash、signal、LMK、`am kill`、Task Manager Stop、force stop、reboot を別経路として、固定条件で各3回試行する。LMK は成立手順を3回試しても終了理由を証明できなければ `UNVERIFIED` で完了し、別の kill を LMK の代用にしない。（ユーザー確認済み）
 - 保存済み WAV の既知信号は自動 threshold で合否判定せず、人間の確認結果を試行記録へ残す。（ユーザー確認済み）
 - 端末側に protocol の最大録音時刻と最大 PCM bytes を保存して host 喪失時も fail-closed で停止し、host へ回収した raw WAV は判定と hash / result 記録の直後に削除する。（ユーザー確認済み）
+- measured trial は clean source commit、built APK SHA-256、installed base APK SHA-256、package version を一致確認した artifact だけで開始する。（agent 仮決め）
 - AVD は実装 smoke test に限定し、PoC の実音声判断には物理 Pixel 系端末を必須とする。（ユーザー確認済み）
 - Android platform API と既存依存だけを使い、production 用の抽象化や永続化基盤は追加しない。検証には Kotlin toolchain と同じ version の test-only `kotlin-test` だけを許可する。（agent 仮決め）
 

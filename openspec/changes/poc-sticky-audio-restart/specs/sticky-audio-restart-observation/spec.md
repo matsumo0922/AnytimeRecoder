@@ -65,7 +65,7 @@ The recording Service SHALL return `START_STICKY` during an active session and S
 
 #### Scenario: Host disappears while capture remains active
 - **WHEN** the host process, adb transport, or network disappears and no Stop command reaches the app
-- **THEN** the Service independently stops capture no later than its persisted elapsed-realtime deadline or PCM-byte limit and does not request another sticky restart
+- **THEN** the Service writes no PCM beyond the strict byte limit and, on its first execution opportunity after the elapsed-realtime deadline, writes no newly read PCM, drops framework and microphone state before fallible file finalization, and does not request another sticky restart
 
 #### Scenario: Persisted state belongs to another boot
 - **WHEN** null-intent recreation reads active state whose boot count differs from the current boot
@@ -204,6 +204,10 @@ When recorder start is observed before the deadline, the protocol SHALL allow at
 - **WHEN** a measured trial is about to start
 - **THEN** the previous Service is absent, no pending restart is observed, a user starts a new session, and a human confirms the known signal in a finalized preflight WAV before termination is attempted
 
+#### Scenario: Pre-termination preparation exceeds its budget
+- **WHEN** the termination mechanism has not been invoked within 180 seconds after the user starts the session
+- **THEN** that attempt is normally stopped and cleaned up without invoking termination, and a new measured trial is prepared
+
 #### Scenario: Baseline cannot be restored
 - **WHEN** pending restart or another prior-trial state remains
 - **THEN** the measured trial does not start until the device is rebooted and the baseline is established again
@@ -236,7 +240,7 @@ All permissions introduced solely for the PoC SHALL be declared only in the debu
 ### Requirement: Retrieved evidence remains outside the repository
 Trace: Issue #2 AC4〜AC6 の録音・試行証拠を安全に保持する非退行 invariant。
 
-The host tool SHALL write captured WAV, device identifiers, trial logs, and human review records only to a mode-0700 directory under the canonical host temporary root, outside every git worktree and outside paths reported as host-backup targets.
+The host tool SHALL write captured WAV, device identifiers, trial logs, and human review records only to a mode-0700 directory under the canonical host temporary root, outside every git worktree and outside paths reported as host-backup targets. Its raw-audio deletion guarantee SHALL cover only copies created under that managed root.
 
 #### Scenario: Output root is inside a worktree
 - **WHEN** the requested output root resolves inside a git worktree
@@ -248,7 +252,11 @@ The host tool SHALL write captured WAV, device identifiers, trial logs, and huma
 
 #### Scenario: Raw audio review completes
 - **WHEN** a human verdict, audio hash, signal ID, and result row have been durably recorded
-- **THEN** every host copy of that trial's `.wav` and `.wav.part` files is immediately deleted and their absence is verified
+- **THEN** every tool-managed copy of that trial's `.wav` and `.wav.part` files is immediately deleted and their absence under the managed root is verified
+
+#### Scenario: Reviewer needs to hear raw audio
+- **WHEN** a reviewer evaluates a WAV
+- **THEN** the managed file is played directly without manual copying, relocation, media-library or editor import, or cloud synchronization
 
 #### Scenario: Parent result is recorded
 - **WHEN** the sanitized trial result has been transferred to the parent Issue report
@@ -300,6 +308,19 @@ The PoC SHALL classify each trial without conflating process death, Service rest
 #### Scenario: Service returns without usable audio
 - **WHEN** the Service restarts but recorder initialization fails, the client is silenced, or a reviewer does not confirm the known signal
 - **THEN** the result separately identifies recorder failure, client silencing, or signal not confirmed and is not classified as successful recovery
+
+### Requirement: Trial evidence identifies the installed app artifact
+Trace: Issue #2 AC6〜AC9 の観測結果を対象実装へ結び付ける非退行 invariant。
+
+Before a measured trial, the host SHALL require a clean source commit and SHALL record the commit SHA, built debug APK SHA-256, installed base APK SHA-256, package name, versionCode, and versionName. The built and installed APK hashes and expected package metadata SHALL match.
+
+#### Scenario: Installed APK differs from the built artifact
+- **WHEN** the installed base APK hash or package metadata differs from the just-built debug artifact
+- **THEN** the measured trial is refused and produces no product result
+
+#### Scenario: Source worktree is dirty
+- **WHEN** tracked or untracked source changes exist after the artifact build
+- **THEN** the measured trial is refused until a clean commit is built and installed
 
 ### Requirement: Product evidence requires a physical Pixel-class device
 Trace: Issue #2 AC7〜AC9、および対象環境の AOSP / Pixel 系実機条件。
