@@ -1,0 +1,18 @@
+schema: spec-driven
+
+context: |
+  Android/Kotlin Multiplatform project. The sticky audio restart PoC is Android-only and belongs in androidApp.
+  minSdk is 26 and targetSdk/compileSdk are 37.
+  Follow AGENTS.md for Kotlin and Compose conventions.
+  GitHub Issue #2 is the authoritative scope and acceptance criteria for this PoC.
+  This change gathers evidence; it does not establish production architecture.
+
+rules:
+  proposal:
+    - "Reference GitHub Issue #2 and state explicit non-goals."
+  design:
+    - Tag decisions with （ユーザー確認済み）, （agent 仮決め）, or （高リスク・要人間確認）.
+    - Prefer Android platform APIs and existing dependencies; do not add speculative abstractions.
+    - Separate intended termination path, mechanism used, and observed process exit reason.
+  tasks:
+    - Keep production recording architecture, quota, locking, and iOS work out of scope.
