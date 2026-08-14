@@ -8,6 +8,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.time.Instant
+import java.util.UUID
 
 internal const val SAMPLE_RATE = 16_000
 internal const val BYTES_PER_FRAME = 2
@@ -19,8 +20,51 @@ internal const val MAX_PCM_BYTES = SAMPLE_RATE * BYTES_PER_FRAME * MAX_CAPTURE_S
 internal data class FrameAnchor(val framePosition: Long, val bootNanos: Long)
 
 internal fun mapFrameToBootNanos(frame: Long, anchor: FrameAnchor): Long? {
-    if (frame < anchor.framePosition) return null
-    return anchor.bootNanos + (frame - anchor.framePosition) * 1_000_000_000L / SAMPLE_RATE
+    val deltaFrames = frame - anchor.framePosition
+    return anchor.bootNanos + deltaFrames * 1_000_000_000L / SAMPLE_RATE
+}
+
+/** 1 回の AudioRecord read を実測 AudioTimestamp に結び付けた範囲。 */
+internal data class ReadFrameRange(
+    val firstFramePosition: Long?,
+    val lastFramePositionExclusive: Long?,
+    val captureStartNanos: Long?,
+    val captureEndNanos: Long?,
+    val mappingStatus: String,
+)
+
+internal fun readFrameRange(
+    bytesRead: Int,
+    timestamp: FrameAnchor?,
+    previousLastFrameExclusive: Long?,
+): ReadFrameRange {
+    require(bytesRead >= 0 && bytesRead % BYTES_PER_FRAME == 0)
+    if (timestamp == null) return unavailableRange("UNAVAILABLE")
+    val frameCount = bytesRead / BYTES_PER_FRAME
+    val firstFrame = timestamp.framePosition - frameCount
+    val continuous = firstFrame >= 0 &&
+        (previousLastFrameExclusive == null || previousLastFrameExclusive == firstFrame)
+    if (!continuous) return unavailableRange("DISCONTINUOUS")
+
+    return ReadFrameRange(
+        firstFramePosition = firstFrame,
+        lastFramePositionExclusive = timestamp.framePosition,
+        captureStartNanos = mapFrameToBootNanos(firstFrame, timestamp),
+        captureEndNanos = timestamp.bootNanos,
+        mappingStatus = "AVAILABLE",
+    )
+}
+
+private fun unavailableRange(status: String) = ReadFrameRange(null, null, null, null, status)
+
+internal fun eventFileName(
+    pid: Int,
+    processStartNanos: Long,
+    instanceId: String,
+): String {
+    require(pid > 0 && processStartNanos >= 0)
+    require(runCatching { UUID.fromString(instanceId) }.isSuccess)
+    return "events-$pid-$processStartNanos-$instanceId.jsonl"
 }
 
 internal fun finalizedWavs(files: List<File>): List<File> = files.filter { it.name.endsWith(".wav") }
@@ -56,11 +100,20 @@ internal class WavChunk(private val part: File) {
     var pcmBytes = 0
         private set
 
-    fun write(buffer: ByteArray, count: Int) {
-        val evenCount = count - count % BYTES_PER_FRAME
-        if (evenCount == 0) return
-        stream.write(buffer, 0, evenCount)
+    val remainingBytes: Int
+        get() = CHUNK_PCM_BYTES - pcmBytes
+
+    fun write(
+        buffer: ByteArray,
+        offset: Int,
+        count: Int,
+    ): Int {
+        require(offset >= 0 && count >= 0 && offset + count <= buffer.size)
+        val evenCount = minOf(count, remainingBytes) - minOf(count, remainingBytes) % BYTES_PER_FRAME
+        if (evenCount == 0) return 0
+        stream.write(buffer, offset, evenCount)
         pcmBytes += evenCount
+        return evenCount
     }
 
     fun finalizeFile(): File {
@@ -88,7 +141,12 @@ internal class PocEventWriter(
     private val protocolHash: String,
     private val bootCount: Int,
 ) {
-    private val output = FileOutputStream(File(sessionDir, "events-${Process.myPid()}.jsonl"), true)
+    private val processStartNanos = SystemClock.elapsedRealtimeNanos()
+    private val processInstanceId = UUID.randomUUID().toString()
+    private val output = FileOutputStream(
+        File(sessionDir, eventFileName(Process.myPid(), processStartNanos, processInstanceId)),
+        false,
+    )
 
     @Synchronized
     fun write(

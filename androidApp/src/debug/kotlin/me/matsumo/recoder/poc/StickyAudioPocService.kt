@@ -40,7 +40,7 @@ class StickyAudioPocService : Service() {
     private var recorder: AudioRecord? = null
 
     @Volatile
-    private var currentChunk: WavChunk? = null
+    private var currentChunk: CapturedChunk? = null
 
     @Volatile
     private var state: PocSessionState? = null
@@ -89,11 +89,11 @@ class StickyAudioPocService : Service() {
         }
 
         return runCatching {
-            if (!restored) PocStateStore.write(this, requestedState)
+            if (!restored) atStage("SESSION_PERSIST") { PocStateStore.write(this, requestedState) }
             startPipeline(requestedState, restored)
             START_STICKY
         }.getOrElse { failure ->
-            failClosed("START_PIPELINE", failure, requestedState)
+            failClosed(failure.stage(), failure.causeOrSelf(), requestedState)
             START_NOT_STICKY
         }
     }
@@ -104,20 +104,23 @@ class StickyAudioPocService : Service() {
     }
 
     private fun startPipeline(session: PocSessionState, restored: Boolean) {
-        val sessionDir = session.sessionDir(this)
-        check(sessionDir.mkdirs() || sessionDir.isDirectory) { "Cannot create evidence directory" }
-        val eventWriter = PocEventWriter(sessionDir, session.sessionId, session.protocol.sha256(), session.bootCount)
+        val sessionDir = atStage("EVIDENCE_INIT") {
+            session.sessionDir(this).also { check(it.mkdirs() || it.isDirectory) { "Cannot create evidence directory" } }
+        }
+        val eventWriter = atStage("EVIDENCE_INIT") {
+            PocEventWriter(sessionDir, session.sessionId, session.protocol.sha256(), session.bootCount)
+        }
         writer = eventWriter
         state = session
         eventWriter.write("SERVICE_START", critical = true, fields = mapOf("nullIntent" to restored))
         writeRecentExitInfo(eventWriter)
-        promoteForeground(session.sessionId)
+        atStage("FOREGROUND_PROMOTION") { promoteForeground(session.sessionId) }
         eventWriter.write("FOREGROUND_PROMOTED", critical = true)
 
         captureThread = thread(name = "sticky-audio-poc-capture") { capture(session, sessionDir, eventWriter) }
     }
 
-    @Suppress("CyclomaticComplexMethod", "NestedBlockDepth")
+    @Suppress("CyclomaticComplexMethod", "LongMethod", "NestedBlockDepth")
     private fun capture(
         session: PocSessionState,
         sessionDir: File,
@@ -125,29 +128,34 @@ class StickyAudioPocService : Service() {
     ) {
         try {
             check(ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
-            val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            check(minimum > 0) { "Unsupported AudioRecord buffer: $minimum" }
+            val minimum = atStage("AUDIO_RECORD_INIT") {
+                AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                    .also { check(it > 0) { "Unsupported AudioRecord buffer: $it" } }
+            }
             val bufferSize = max(minimum, SAMPLE_RATE * BYTES_PER_FRAME / 10).let { it - it % BYTES_PER_FRAME }
-            val audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize,
-            )
-            check(audioRecord.state == AudioRecord.STATE_INITIALIZED)
+            val audioRecord = atStage("AUDIO_RECORD_INIT") {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize,
+                ).also { check(it.state == AudioRecord.STATE_INITIALIZED) }
+            }
             recorder = audioRecord
             registerSilencing(audioRecord, eventWriter)
-            audioRecord.startRecording()
+            atStage("AUDIO_RECORD_START") { audioRecord.startRecording() }
             eventWriter.write("RECORDER_STARTED", critical = true, fields = mapOf("bufferBytes" to bufferSize))
 
             val buffer = ByteArray(bufferSize)
             var totalBytes = existingPcmBytes(session)
             var sequence = finalizedWavs(sessionDir.listFiles()?.toList().orEmpty()).size
-            var framePosition = totalBytes / BYTES_PER_FRAME
+            var previousLastFrame: Long? = null
             while (!stopRequested.get()) {
-                val read = audioRecord.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
-                if (read < 0) error("AudioRecord.read failed: $read")
+                val read = atStage("AUDIO_RECORD_READ") {
+                    audioRecord.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                        .also { check(it >= 0) { "AudioRecord.read failed: $it" } }
+                }
                 val budget = (session.maxPcmBytes - totalBytes).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 if (SystemClock.elapsedRealtimeNanos() >= session.deadlineNanos || budget <= 0) {
                     stopForLimit("CAPTURE_LIMIT")
@@ -156,12 +164,20 @@ class StickyAudioPocService : Service() {
 
                 val count = minOf(read, budget) - minOf(read, budget) % BYTES_PER_FRAME
                 if (count > 0) {
-                    val chunk = currentChunk ?: openChunk(session, sessionDir, sequence++).also { currentChunk = it }
-                    chunk.write(buffer, count)
-                    totalBytes += count
-                    framePosition += count / BYTES_PER_FRAME
-                    timestamp(audioRecord)?.let(eventWriter::anchor)
-                    if (chunk.pcmBytes >= CHUNK_PCM_BYTES) finalizeChunk(eventWriter, framePosition)
+                    val anchor = timestamp(audioRecord)?.also(eventWriter::anchor)?.let {
+                        FrameAnchor(it.framePosition, it.nanoTime)
+                    }
+                    val range = readFrameRange(count, anchor, previousLastFrame)
+                    previousLastFrame = anchor?.framePosition
+                    var offset = 0
+                    while (offset < count) {
+                        val chunk = currentChunk ?: openChunk(session, sessionDir, sequence++).also { currentChunk = it }
+                        val written = chunk.write(buffer, offset, count - offset, range)
+                        check(written > 0)
+                        offset += written
+                        totalBytes += written
+                        if (chunk.remainingBytes == 0) finalizeChunk(eventWriter)
+                    }
                 }
                 if (count < read || totalBytes >= session.maxPcmBytes) {
                     stopForLimit("BYTE_LIMIT")
@@ -170,7 +186,7 @@ class StickyAudioPocService : Service() {
             }
             if (!stopRequested.get()) stopCapture("CAPTURE_LOOP_ENDED")
         } catch (failure: Throwable) {
-            failClosed("CAPTURE", failure, session)
+            failClosed(failure.stage(), failure.causeOrSelf(), session)
         }
     }
 
@@ -178,19 +194,20 @@ class StickyAudioPocService : Service() {
         session: PocSessionState,
         directory: File,
         sequence: Int,
-    ): WavChunk {
+    ): CapturedChunk {
         val name = "${session.sessionId}-${session.bootCount}-${SystemClock.elapsedRealtimeNanos()}-${Process.myPid()}-$sequence.wav.part"
-        return WavChunk(File(directory, name)).also { writer?.write("CHUNK_OPEN", fields = mapOf("name" to name)) }
+        return atStage("EVIDENCE_INIT") { CapturedChunk(WavChunk(File(directory, name))) }
+            .also { writer?.write("CHUNK_OPEN", fields = mapOf("name" to name)) }
     }
 
-    private fun finalizeChunk(eventWriter: PocEventWriter, lastFrame: Long) {
+    private fun finalizeChunk(eventWriter: PocEventWriter) {
         val chunk = currentChunk ?: return
         currentChunk = null
-        val file = chunk.finalizeFile()
+        val file = atStage("WAV_FINALIZE") { chunk.finalizeFile() }
         eventWriter.write(
             "CHUNK_FINALIZED",
             critical = true,
-            fields = mapOf("name" to file.name, "pcmBytes" to chunk.pcmBytes, "lastFramePosition" to lastFrame),
+            fields = chunk.evidence(file.name),
         )
     }
 
@@ -198,12 +215,17 @@ class StickyAudioPocService : Service() {
         stopRequested.set(true)
         stopSelf()
         releaseRecorderFirst()
-        state?.let { runCatching { PocStateStore.deactivate(this, it) } }
-        runCatching {
+        persistedState()?.let { runCatching { PocStateStore.deactivate(this, it) } }
+        val finalizeFailure = runCatching {
             currentChunk?.let { chunk ->
                 currentChunk = null
-                chunk.finalizeFile()
+                val file = chunk.finalizeFile()
+                writer?.write("CHUNK_FINALIZED", critical = true, fields = chunk.evidence(file.name))
             }
+        }.exceptionOrNull()
+        if (finalizeFailure != null) {
+            failClosed("WAV_FINALIZE", finalizeFailure, state)
+            return
         }
         writer?.write(reason, critical = true)
         writer?.close()
@@ -214,12 +236,17 @@ class StickyAudioPocService : Service() {
         if (!stopRequested.compareAndSet(false, true)) return
         stopSelf()
         releaseRecorderFirst()
-        state?.let { runCatching { PocStateStore.deactivate(this, it) } }
-        runCatching {
+        persistedState()?.let { runCatching { PocStateStore.deactivate(this, it) } }
+        val finalizeFailure = runCatching {
             currentChunk?.let { chunk ->
                 currentChunk = null
-                chunk.finalizeFile()
+                val file = chunk.finalizeFile()
+                writer?.write("CHUNK_FINALIZED", critical = true, fields = chunk.evidence(file.name))
             }
+        }.exceptionOrNull()
+        if (finalizeFailure != null) {
+            failClosed("WAV_FINALIZE", finalizeFailure, state)
+            return
         }
         writer?.write(reason, critical = true)
         writer?.close()
@@ -248,6 +275,8 @@ class StickyAudioPocService : Service() {
         runCatching { value?.stop() }
         value?.release()
     }
+
+    private fun persistedState(): PocSessionState? = state ?: PocStateStore.read(this).getOrNull()
 
     private fun promoteForeground(sessionId: String) {
         val manager = getSystemService(NotificationManager::class.java)
@@ -321,4 +350,76 @@ class StickyAudioPocService : Service() {
         private const val NOTIFICATION_ID = 29021
         private const val TAG = "StickyAudioPoc"
     }
+}
+
+private class PocStageFailure(val stageName: String, cause: Throwable) : RuntimeException(cause)
+
+private inline fun <T> atStage(stage: String, block: () -> T): T = try {
+    block()
+} catch (failure: PocStageFailure) {
+    throw failure
+} catch (failure: Throwable) {
+    throw PocStageFailure(stage, failure)
+}
+
+private fun Throwable.stage(): String = (this as? PocStageFailure)?.stageName ?: "CAPTURE"
+
+private fun Throwable.causeOrSelf(): Throwable = (this as? PocStageFailure)?.cause ?: this
+
+/** WAV chunk と実測 frame/time range を同じ寿命で保持する。 */
+private class CapturedChunk(private val wav: WavChunk) {
+    private var firstFramePosition: Long? = null
+    private var lastFramePositionExclusive: Long? = null
+    private var captureStartNanos: Long? = null
+    private var captureEndNanos: Long? = null
+    private var mappingStatus = "AVAILABLE"
+
+    val pcmBytes: Int
+        get() = wav.pcmBytes
+
+    val remainingBytes: Int
+        get() = wav.remainingBytes
+
+    fun write(
+        buffer: ByteArray,
+        offset: Int,
+        count: Int,
+        range: ReadFrameRange,
+    ): Int {
+        val written = wav.write(buffer, offset, count)
+        if (written == 0) return 0
+        if (range.mappingStatus != "AVAILABLE") {
+            mappingStatus = range.mappingStatus
+            return written
+        }
+
+        val readFirst = checkNotNull(range.firstFramePosition)
+        val pieceFirst = readFirst + offset / BYTES_PER_FRAME
+        val pieceLast = pieceFirst + written / BYTES_PER_FRAME
+        val previousLast = lastFramePositionExclusive
+        if (previousLast != null && previousLast != pieceFirst) mappingStatus = "DISCONTINUOUS"
+        if (firstFramePosition == null) {
+            firstFramePosition = pieceFirst
+            captureStartNanos = checkNotNull(range.captureStartNanos) +
+                offset / BYTES_PER_FRAME * 1_000_000_000L / SAMPLE_RATE
+        }
+        lastFramePositionExclusive = pieceLast
+        captureEndNanos = checkNotNull(range.captureStartNanos) +
+            (offset / BYTES_PER_FRAME + written / BYTES_PER_FRAME) * 1_000_000_000L / SAMPLE_RATE
+        return written
+    }
+
+    fun finalizeFile(): File = wav.finalizeFile()
+
+    fun closePartial() = wav.closePartial()
+
+    fun evidence(name: String): Map<String, Any?> = mapOf(
+        "name" to name,
+        "pcmBytes" to pcmBytes,
+        "firstFramePosition" to firstFramePosition,
+        "lastFramePositionExclusive" to lastFramePositionExclusive,
+        "captureStartNanos" to captureStartNanos,
+        "captureEndNanos" to captureEndNanos,
+        "mappingStatus" to mappingStatus,
+    )
 }

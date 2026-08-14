@@ -4,6 +4,7 @@ set -euo pipefail
 readonly POC_PACKAGE="me.matsumo.recoder.debug"
 readonly POC_ACTIVITY="me.matsumo.recoder.poc.StickyAudioPocActivity"
 readonly POC_SERVICE="me.matsumo.recoder.poc.StickyAudioPocService"
+readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 readonly -a PROTOCOL_KEYS=(PROTOCOL_VERSION SIGNAL_ID SIGNAL_ASSET_SHA256 PLAYBACK_VOLUME_PERCENT DISTANCE_CM EMISSION_INTERVAL_MS)
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -64,12 +65,68 @@ require_uuid() { [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]
 private_root() {
     local requested="${1:-${TMPDIR:-/tmp}}" canonical trial
     canonical="$(cd "$requested" && pwd -P)"
-    case "$canonical/" in "$PWD/"*|*/AnytimeRecoder*/*) die "host root overlaps a worktree";; esac
+    reject_worktree_path "$canonical"
     if command -v tmutil >/dev/null; then tmutil isexcluded "$canonical" | grep -q '\[Excluded\]' || die "host root is not excluded from backup"; fi
     trial="$(mktemp -d "$canonical/sticky-audio-poc.XXXXXX")"
     chmod 700 "$trial"
-    [[ "$(stat -f '%Lp' "$trial")" == 700 ]] || die "host directory is not mode 0700"
+    python3 - "$trial/.sticky-audio-poc-managed" <<'PY'
+import os, secrets, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+os.write(fd, (secrets.token_hex(32) + "\n").encode())
+os.fsync(fd)
+os.close(fd)
+PY
+    assert_managed_root "$trial"
     printf '%s\n' "$trial"
+}
+
+reject_worktree_path() {
+    local candidate="$1" worktree
+    while IFS= read -r worktree; do
+        [[ -n "$worktree" ]] || continue
+        case "$candidate/" in "$worktree/"*) die "host root overlaps git worktree: $worktree";; esac
+    done < <(git -C "$REPO_ROOT" worktree list --porcelain | sed -n 's/^worktree //p')
+}
+
+assert_managed_root() {
+    local requested="$1" canonical
+    [[ -d "$requested" ]] || die "managed trial directory is missing"
+    canonical="$(cd "$requested" && pwd -P)"
+    [[ "$canonical" == "$requested" ]] || die "trial directory must be canonical"
+    [[ -f "$canonical/.sticky-audio-poc-managed" ]] || die "tool-created marker is absent"
+    [[ "$(stat -f '%Lp' "$canonical")" == 700 ]] || die "host directory is not mode 0700"
+    reject_worktree_path "$canonical"
+    if command -v tmutil >/dev/null; then tmutil isexcluded "$canonical" | grep -q '\[Excluded\]' || die "trial directory is not excluded from backup"; fi
+}
+
+durable_append() {
+    local file="$1" row="$2"
+    python3 - "$file" "$row" <<'PY'
+import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+os.write(fd, (sys.argv[2].replace("\\t", "\t") + "\n").encode())
+os.fsync(fd)
+os.close(fd)
+PY
+}
+
+json_field() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+
+device_state() { adb -s "$ANDROID_SERIAL" exec-out run-as "$POC_PACKAGE" cat no_backup/sticky-audio-poc/session-state.json | tr -d '\r'; }
+device_uptime_nanos() { adb -s "$ANDROID_SERIAL" shell cat /proc/uptime | python3 -c 'import sys; print(int(float(sys.stdin.read().split()[0])*1_000_000_000))'; }
+
+device_manifest() {
+    local session="$1"
+    adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c \
+        "'for f in no_backup/sticky-audio-poc/$session/*; do [ -f \"\$f\" ] || continue; printf \"%s %s %s\\n\" \"\$(sha256sum \"\$f\" | cut -d\" \" -f1)\" \"\$(stat -c %s \"\$f\")\" \"\${f##*/}\"; done'" | tr -d '\r' | sort
+}
+
+host_manifest() {
+    local directory="$1" file
+    for file in "$directory"/*; do
+        [[ -f "$file" ]] || continue
+        printf '%s %s %s\n' "$(shasum -a 256 "$file" | awk '{print $1}')" "$(stat -f '%z' "$file")" "$(basename "$file")"
+    done | sort
 }
 
 device_snapshot() {

@@ -26,11 +26,14 @@ bash -n tools/sticky-audio-poc/*.sh
 export ANDROID_SERIAL=<physical-pixel-serial>
 ./gradlew :androidApp:assembleDebug --no-daemon --no-configuration-cache
 trial_root="$(tools/sticky-audio-poc/trial.sh prepare)"
-tools/sticky-audio-poc/trial.sh launch
-tools/sticky-audio-poc/trial.sh emit "$trial_root"
-tools/sticky-audio-poc/trial.sh observe "$trial_root" 600
-tools/sticky-audio-poc/trial.sh terminate crash "$trial_root"
+tools/sticky-audio-poc/trial.sh launch "$trial_root"
+# 表示中の Start を押す
+tools/sticky-audio-poc/trial.sh baseline "$trial_root"
+tools/sticky-audio-poc/trial.sh preflight "$trial_root" positive CONFIRMED
+tools/sticky-audio-poc/trial.sh terminate-observe "$trial_root" crash positive
 ```
+
+`terminate-observe` は command return ではなく exact old PID の消滅を Start 起点180秒以内に確認してから、固定600秒の観測を開始します。replacement PID は別欄に記録し、Activity を observer として再表示しません。positive mode は protocol interval で信号を出し続け、negative mode は信号を一度も出しません。Service の再生成と `RECORDER_STARTED` は別々に判定します。
 
 `crash`、`am-kill` control、端末 UI の `task-manager-stop`、`force-stop`、`reboot` は別経路です。`signal` と `memory-pressure` は対象端末で明示的に利用できる凍結手順をそれぞれ `POC_SIGNAL_COMMAND` / `POC_MEMORY_PRESSURE_COMMAND` に指定した場合だけ実行します。LMK は3回の凍結手順で理由を証明できなければ `UNVERIFIED` とし、crash や signal を代用しません。各実行可能経路で3回の valid trial を行います。
 
@@ -38,12 +41,14 @@ tools/sticky-audio-poc/trial.sh terminate crash "$trial_root"
 
 終了操作前に finalized WAV のパターンを人間が確認し、positive preflight とします。negative control では同じ interval に信号を再生せず、対応 WAV に固定パターンがないことを確認します。emission ごとに host UTC / monotonic time、device clock 対応の前後値と uncertainty を trial record に残します。`AUDIO_TIMESTAMP` の `TIMEBASE_BOOTTIME` anchor が欠落・不連続・範囲外なら、人間が音を聞けても timed signal recovery の根拠にしません。
 
-回収は app-generated UUID だけを受け付け、`adb exec-out run-as` から mode 0700 の private host temp directory に直接展開します。末尾が torn な JSONL は、その process file の不完全な最終行だけを無視します。正常 Stop、Service / pending restart 不在、`active=false`、2回の file snapshot 安定、name / size / hash が一致する final pull の後だけ exact device session を削除します。
+回収は app-generated UUID だけを受け付け、`adb exec-out run-as` から tool-created marker を持つ mode 0700 の canonical private host temp directory に直接展開します。全 git worktree と backup 対象 path は拒否します。JSONL が torn または不正なら trial を無効にします。正常 Stop、Service / pending restart 不在、`active=false`、2回の file snapshot 安定、name / size / hash が一致する final pull の後だけ exact device session を削除します。
 
 ```bash
-tools/sticky-audio-poc/trial.sh pull "$trial_root" <session-uuid>
-tools/sticky-audio-poc/trial.sh review "$trial_root" "$trial_root/device/<session-uuid>/<chunk>.wav" CONFIRMED
-tools/sticky-audio-poc/trial.sh cleanup "$trial_root" <session-uuid>
+# 通知または表示中の Activity で Stop を押す
+tools/sticky-audio-poc/trial.sh record-stop "$trial_root"
+tools/sticky-audio-poc/trial.sh pull "$trial_root"
+tools/sticky-audio-poc/trial.sh cleanup "$trial_root"
+tools/sticky-audio-poc/trial.sh review "$trial_root" "$trial_root/device/<session-uuid>/<chunk>.wav" positive CONFIRMED
 ```
 
 review verdict は `CONFIRMED`、`NOT_CONFIRMED`、`AMBIGUOUS` のいずれかです。`afplay` で managed WAV を直接再生し、verdict、signal ID、WAV name、review time、SHA-256 を同期記録した直後にその raw WAV を削除します。手動 copy、移動、media library / editor import、cloud sync は行いません。親 Issue へ sanitized result を転記した後、残る private trial directory も明示削除します。
@@ -57,3 +62,5 @@ review verdict は `CONFIRMED`、`NOT_CONFIRMED`、`AMBIGUOUS` のいずれか�
 | crash | 1 |  |  |  |  |  |  |  |  |  |  |
 
 outcome は `TERMINATION_NOT_ESTABLISHED`、`SERVICE_NOT_OBSERVED_WITHIN_WINDOW`、`SERVICE_RESTARTED_RECORDER_FAILED`、`SERVICE_RESTARTED_CLIENT_SILENCED`、`SERVICE_RESTARTED_SIGNAL_NOT_CONFIRMED`、`SERVICE_RESTARTED_SIGNAL_CONFIRMED`、`AUDIO_EVIDENCE_NOT_FINALIZED`、`SIGNAL_REVIEW_AMBIGUOUS`、`HOST_OBSERVATION_LOST`、`UNKNOWN_GAP` を区別します。Task Manager Stop、force-stop、reboot は sticky restart を抑止し得る対照経路であり、成功する sticky restart を期待した経路へ読み替えません。
+
+LMK / memory-pressure は同じ凍結済み手順を3回実行し、3回とも exact old PID death と観測された exit reason を結び付けられない場合は `UNVERIFIED` として表に残します。別の crash、signal、command 名から理由を補完しません。positive と negative control は別 session とし、各 session で `baseline` と `preflight` を実行します。

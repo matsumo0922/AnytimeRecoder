@@ -7,7 +7,6 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class PocEvidenceTest {
@@ -29,7 +28,7 @@ class PocEvidenceTest {
     fun frameRangeMapsFromBootTimeAnchor() {
         val anchor = FrameAnchor(framePosition = 16_000, bootNanos = 2_000_000_000)
         assertEquals(3_000_000_000, mapFrameToBootNanos(32_000, anchor))
-        assertNull(mapFrameToBootNanos(15_999, anchor))
+        assertEquals(1_999_937_500, mapFrameToBootNanos(15_999, anchor))
     }
 
     @Test
@@ -37,13 +36,46 @@ class PocEvidenceTest {
         val directory = createTempDirectory("sticky-audio-poc-test").toFile()
         try {
             val chunk = WavChunk(File(directory, "partial.wav.part"))
-            chunk.write(byteArrayOf(1, 2, 3), 3)
+            chunk.write(byteArrayOf(1, 2, 3), 0, 3)
             val wav = chunk.finalizeFile()
             assertEquals(46, wav.length())
             assertTrue(wav.name.endsWith(".wav"))
         } finally {
             directory.deleteRecursively()
         }
+    }
+
+    @Test
+    fun readRangeUsesAudioTimestampAndRejectsDiscontinuity() {
+        val available = readFrameRange(3_200, FrameAnchor(3_200, 2_000_000_000), 1_600)
+        assertEquals("AVAILABLE", available.mappingStatus)
+        assertEquals(1_600, available.firstFramePosition)
+        assertEquals(2_000_000_000, available.captureEndNanos)
+
+        val discontinuous = readFrameRange(3_200, FrameAnchor(4_000, 3_000_000_000), 1_600)
+        assertEquals("DISCONTINUOUS", discontinuous.mappingStatus)
+        assertEquals(null, discontinuous.captureStartNanos)
+    }
+
+    @Test
+    fun wavChunkNeverCrossesTenSecondBoundary() {
+        val directory = createTempDirectory("sticky-audio-poc-boundary-test").toFile()
+        try {
+            val chunk = WavChunk(File(directory, "exact.wav.part"))
+            val buffer = ByteArray(CHUNK_PCM_BYTES + 42)
+            assertEquals(CHUNK_PCM_BYTES, chunk.write(buffer, 0, buffer.size))
+            assertEquals(0, chunk.remainingBytes)
+            assertEquals(CHUNK_PCM_BYTES + 44L, chunk.finalizeFile().length())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun processInstanceMakesEventFileUniqueWhenPidIsReused() {
+        val first = eventFileName(42, 123, "00000000-0000-4000-8000-000000000001")
+        val second = eventFileName(42, 123, "00000000-0000-4000-8000-000000000002")
+        assertTrue(first != second)
     }
 
     private fun ByteArray.intAt(offset: Int) = ByteBuffer.wrap(this, offset, 4).order(ByteOrder.LITTLE_ENDIAN).int

@@ -12,6 +12,7 @@ internal data class PocSessionState(
     val sessionId: String,
     val active: Boolean,
     val bootCount: Int,
+    val startedElapsedRealtimeNanos: Long,
     val deadlineNanos: Long,
     val maxPcmBytes: Long,
     val protocol: PocProtocol,
@@ -26,14 +27,18 @@ internal object PocStateStore {
     fun root(context: Context) = File(context.noBackupFilesDir, "sticky-audio-poc")
     private fun file(context: Context) = AtomicFile(File(root(context), "session-state.json"))
 
-    fun new(context: Context, protocol: PocProtocol): PocSessionState = PocSessionState(
-        sessionId = UUID.randomUUID().toString(),
-        active = true,
-        bootCount = bootCount(context),
-        deadlineNanos = android.os.SystemClock.elapsedRealtimeNanos() + MAX_CAPTURE_SECONDS * 1_000_000_000L,
-        maxPcmBytes = MAX_PCM_BYTES,
-        protocol = protocol,
-    )
+    fun new(context: Context, protocol: PocProtocol): PocSessionState {
+        val startedNanos = android.os.SystemClock.elapsedRealtimeNanos()
+        return PocSessionState(
+            sessionId = UUID.randomUUID().toString(),
+            active = true,
+            bootCount = bootCount(context),
+            startedElapsedRealtimeNanos = startedNanos,
+            deadlineNanos = startedNanos + MAX_CAPTURE_SECONDS * 1_000_000_000L,
+            maxPcmBytes = MAX_PCM_BYTES,
+            protocol = protocol,
+        )
+    }
 
     fun write(context: Context, state: PocSessionState) {
         root(context).mkdirs().also { check(it || root(context).isDirectory) }
@@ -59,6 +64,7 @@ internal object PocStateStore {
             sessionId = sessionId,
             active = json.getBoolean("active"),
             bootCount = json.getInt("bootCount"),
+            startedElapsedRealtimeNanos = json.getLong("startedElapsedRealtimeNanos"),
             deadlineNanos = json.getLong("deadlineNanos"),
             maxPcmBytes = json.getLong("maxPcmBytes"),
             protocol = protocol,
@@ -74,6 +80,7 @@ private fun PocSessionState.json() = JSONObject().apply {
     put("sessionId", sessionId)
     put("active", active)
     put("bootCount", bootCount)
+    put("startedElapsedRealtimeNanos", startedElapsedRealtimeNanos)
     put("deadlineNanos", deadlineNanos)
     put("maxPcmBytes", maxPcmBytes)
     put("sampleRate", SAMPLE_RATE)
