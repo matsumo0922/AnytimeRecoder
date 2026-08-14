@@ -119,7 +119,7 @@ host tool が private trial root に作成した managed `.wav` / `.wav.part` �
 
 10分以内に service が復帰しなければ `NOT_OBSERVED_WITHIN_WINDOW` とし、永久に復帰しないとは表現しない。deadline 内に復帰しても grace 内に finalized WAV を作れなければ `AUDIO_EVIDENCE_NOT_FINALIZED` とし、`SIGNAL_NOT_CONFIRMED` にはしない。
 
-各 trial 前に正常 Stop、service 不在、pending restart 不在、新しいユーザー Start、既知信号検出を確認する。同一 baseline を確認できなければ試行を開始せず、device reboot 後に再セットアップする。新規 Start から終了 mechanism 実行までの pre-termination budget は180秒とし、超過した trial は終了操作を実行せず正常 Stop / cleanup 後に再試行する。これにより900秒の app-side上限へ、180秒の準備、600秒の観測、15秒の evidence grace が収まる。
+各 trial 前に正常 Stop、service 不在、pending restart 不在、新しいユーザー Start、既知信号検出を確認する。同一 baseline を確認できなければ試行を開始せず、device reboot 後に再セットアップする。新規 Start から旧 PID の process death 成立確認までの pre-termination budget は180秒とする。180秒以内に process death を成立確認できなければ正常 Stop / cleanup し、その attempt を `TERMINATION_NOT_ESTABLISHED`、LMK の3回目なら経路を `UNVERIFIED` として記録する。これにより900秒の app-side上限へ、同じ Start 起点で180秒の準備・終了成立確認、600秒の観測、15秒の evidence grace が収まる。
 
 trial outcome は少なくとも次を区別する。
 

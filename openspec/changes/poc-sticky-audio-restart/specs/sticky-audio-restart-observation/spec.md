@@ -205,8 +205,8 @@ When recorder start is observed before the deadline, the protocol SHALL allow at
 - **THEN** the previous Service is absent, no pending restart is observed, a user starts a new session, and a human confirms the known signal in a finalized preflight WAV before termination is attempted
 
 #### Scenario: Pre-termination preparation exceeds its budget
-- **WHEN** the termination mechanism has not been invoked within 180 seconds after the user starts the session
-- **THEN** that attempt is normally stopped and cleaned up without invoking termination, and a new measured trial is prepared
+- **WHEN** the original PID's process death has not been established within 180 seconds after the user starts the session
+- **THEN** that attempt is normally stopped and cleaned up as `TERMINATION_NOT_ESTABLISHED`; after the third frozen LMK attempt the path is completed as `UNVERIFIED`
 
 #### Scenario: Baseline cannot be restored
 - **WHEN** pending restart or another prior-trial state remains
