@@ -15,6 +15,11 @@ expect_failure bash -c '. "$1/lib.sh"; assert_managed_root /tmp' _ "$SCRIPT_DIR"
 expect_failure bash -c '. "$1/lib.sh"; reject_worktree_path "$2/child"' _ "$SCRIPT_DIR" "$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 managed="$(bash -c '. "$1/lib.sh"; private_root "$2"' _ "$SCRIPT_DIR" "$test_root")"
 bash -c '. "$1/lib.sh"; assert_managed_root "$2"' _ "$SCRIPT_DIR" "$managed"
+mkdir -p "$managed/device/session"
+touch "$managed/device/session/captured.wav" "$managed/device/session/captured.wav.part" "$managed/device/session/events.jsonl" "$managed/known-signal.wav"
+bash -c '. "$1/lib.sh"; delete_captured_audio "$2"' _ "$SCRIPT_DIR" "$managed"
+[[ -f "$managed/device/session/events.jsonl" && -f "$managed/known-signal.wav" ]]
+[[ -z "$(find "$managed/device" -type f \( -name '*.wav' -o -name '*.wav.part' \) -print -quit)" ]]
 ln -s "$managed" "$test_root/managed-link"
 expect_failure bash -c '. "$1/lib.sh"; assert_managed_root "$2"' _ "$SCRIPT_DIR" "$test_root/managed-link"
 signal="$test_root/signal.wav"

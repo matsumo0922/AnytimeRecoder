@@ -282,9 +282,7 @@ class StickyAudioPocService : Service() {
         stopReason = reason
         stopSelf()
         releaseRecorderFirst()
-        val session = persistedState()?.takeIf { stopState ->
-            stopState.active && stopState.bootCount == runCatching { PocStateStore.bootCount(this) }.getOrNull()
-        }
+        val session = persistedState()?.takeIf(PocSessionState::active)
         session?.let { runCatching { PocStateStore.deactivate(this, it) } }
         if (writer == null && session != null) {
             writer = runCatching {

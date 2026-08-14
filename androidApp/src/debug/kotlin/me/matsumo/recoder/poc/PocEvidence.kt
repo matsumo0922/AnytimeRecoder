@@ -25,6 +25,19 @@ internal fun mapFrameToBootNanos(frame: Long, anchor: FrameAnchor): Long {
     return anchor.bootNanos + deltaFrames * 1_000_000_000L / SAMPLE_RATE
 }
 
+private fun FrameAnchor.isNonNegative() = framePosition >= 0 && bootNanos >= 0
+
+private fun FrameAnchor.matches(other: FrameAnchor) =
+    framePosition == other.framePosition && bootNanos == other.bootNanos
+
+private fun FrameAnchor.advancesFrom(other: FrameAnchor) =
+    framePosition > other.framePosition && bootNanos > other.bootNanos
+
+private fun FrameAnchor.slopeResidualFrom(other: FrameAnchor): Long {
+    val frameNanos = (framePosition - other.framePosition) * 1_000_000_000L / SAMPLE_RATE
+    return abs(bootNanos - other.bootNanos - frameNanos)
+}
+
 /** AudioTimestamp の実 anchor を read size と独立に検証する。 */
 internal data class EndpointMapping(
     val bootNanos: Long?,
@@ -44,29 +57,27 @@ internal class TimestampAnchorTracker(val bufferFrameCount: Int) {
         private set
     var status = "UNAVAILABLE"
         private set
+    private var reference: FrameAnchor? = null
     private var lastAdvanceDeliveredFrame = 0L
 
     fun observe(anchor: FrameAnchor, deliveredFrame: Long) {
         require(deliveredFrame >= 0)
         val previous = latest
-        val validValues = anchor.framePosition >= 0 && anchor.bootNanos >= 0
-        val sameAnchor = previous != null &&
-            anchor.framePosition == previous.framePosition && anchor.bootNanos == previous.bootNanos
-        val bothAdvance = previous != null &&
-            anchor.framePosition > previous.framePosition && anchor.bootNanos > previous.bootNanos
-        val residual = if (bothAdvance) {
-            val frameNanos = (anchor.framePosition - checkNotNull(previous).framePosition) * 1_000_000_000L / SAMPLE_RATE
-            abs(anchor.bootNanos - previous.bootNanos - frameNanos)
-        } else {
-            0L
-        }
-        val valid = validValues && (previous == null || sameAnchor || bothAdvance) && residual <= toleranceNanos
+        val sameAnchor = previous?.let(anchor::matches) == true
+        val bothAdvance = previous?.let(anchor::advancesFrom) == true
+        val stepResidual = previous?.takeIf { bothAdvance }?.let(anchor::slopeResidualFrom) ?: 0L
+        val stable = reference
+        val referenceResidual = stable?.takeIf { bothAdvance }?.let(anchor::slopeResidualFrom) ?: 0L
+        val validSequence = previous == null || sameAnchor || bothAdvance
+        val residualsValid = stepResidual <= toleranceNanos && referenceResidual <= toleranceNanos
+        val valid = anchor.isNonNegative() && validSequence && residualsValid
         if (!valid) {
             status = "DISCONTINUOUS"
             return
         }
         if (sameAnchor) return
         latest = anchor
+        if (reference == null) reference = anchor
         lastAdvanceDeliveredFrame = deliveredFrame
         if (status != "DISCONTINUOUS") status = "AVAILABLE"
     }

@@ -158,6 +158,13 @@ host_manifest() {
     done | sort
 }
 
+delete_captured_audio() {
+    local output="$1"
+    assert_managed_root "$output"
+    [[ ! -d "$output/device" ]] || find "$output/device" -type f \( -name '*.wav' -o -name '*.wav.part' \) -delete
+    [[ ! -d "$output/device" || -z "$(find "$output/device" -type f \( -name '*.wav' -o -name '*.wav.part' \) -print -quit)" ]] || die "captured audio deletion failed"
+}
+
 device_snapshot() {
     adb -s "$ANDROID_SERIAL" get-state
     adb -s "$ANDROID_SERIAL" shell getprop ro.build.fingerprint

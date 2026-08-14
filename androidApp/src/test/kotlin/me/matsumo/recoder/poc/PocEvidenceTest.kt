@@ -63,6 +63,15 @@ class PocEvidenceTest {
     }
 
     @Test
+    fun toleratedStepResidualCannotAccumulate() {
+        val tracker = TimestampAnchorTracker(bufferFrameCount = 1_600)
+        tracker.observe(FrameAnchor(0, 1_000_000_000), deliveredFrame = 0)
+        tracker.observe(FrameAnchor(1_600, 1_200_000_000), deliveredFrame = 1_600)
+        tracker.observe(FrameAnchor(3_200, 1_400_000_000), deliveredFrame = 3_200)
+        assertEquals("DISCONTINUOUS", tracker.status)
+    }
+
+    @Test
     fun repeatedTimestampDoesNotRefreshFreshness() {
         val tracker = TimestampAnchorTracker(bufferFrameCount = 1_600)
         val anchor = FrameAnchor(0, 1_000_000_000)

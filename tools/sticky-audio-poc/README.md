@@ -37,6 +37,8 @@ tools/sticky-audio-poc/trial.sh terminate-observe "$trial_root" crash positive
 
 Start 起点180秒の期限切れや old PID death / reboot boundary を成立させられない場合、tool は `TERMINATION_NOT_ESTABLISHED` を同期記録し、表示中の Activity または通知から通常 Stop を行うよう求めます。`active=false`、`USER_STOP`、Service / pending restart 不在、snapshot 安定を検証して安全に回収し、device unavailable の場合は cleanup pending を記録します。
 
+この無効trialの通常Stop cleanupは、name / size / hashが一致する回収後にexact inactive device sessionを削除し、回収した`.wav` / `.wav.part`も人間のreviewへ回さず直ちに削除します。全段階が成功した場合だけ`VERIFIED_AND_REMOVED`を記録し、途中失敗はevidenceを保持して`NORMAL_STOP_CLEANUP_PENDING`とします。
+
 最初のreplacement PIDは専用artifactへ固定し、そのPIDの`SERVICE_START(nullIntent=true)`、`RECORDER_STARTED`、`CLIENT_SILENCED`、`FAILURE` stage/exceptionを別々に記録します。`CLIENT_SILENCED`は`TRUE`、`FALSE`、`UNSUPPORTED`、`UNAVAILABLE`、`NOT_OBSERVED`を保持し、`TRUE`は`SERVICE_RESTARTED_CLIENT_SILENCED`に分類します。
 
 `crash`、`am-kill` control、端末 UI の `task-manager-stop`、`force-stop`、`reboot` は別経路です。`signal` と `memory-pressure` は対象端末で明示的に利用できる凍結手順をそれぞれ `POC_SIGNAL_COMMAND` / `POC_MEMORY_PRESSURE_COMMAND` に指定した場合だけ実行します。LMK は3回の凍結手順で理由を証明できなければ `UNVERIFIED` とし、crash や signal を代用しません。各実行可能経路で3回の valid trial を行います。
@@ -54,6 +56,10 @@ tools/sticky-audio-poc/trial.sh pull "$trial_root"
 tools/sticky-audio-poc/trial.sh cleanup "$trial_root"
 tools/sticky-audio-poc/trial.sh review "$trial_root" "$trial_root/device/<session-uuid>/<chunk>.wav" positive
 ```
+
+`reboot`後にpersisted stateが`active=true`のままServiceだけ消えている場合、`record-stop`はfrozen protocolでActivityをobserverとして再表示します。表示されたStopを押すと、録音やforeground promotionを開始せずstale stateをinactive化して`USER_STOP`を残します。このobserver PIDは`cleanup-observer.tsv`へ別記録され、replacement PIDには使われません。
+
+3回のreboot試行は、各回で新しい`prepare` → `launch` → Start → screen off → `baseline` → `preflight` → `terminate-observe ... reboot ...`を行います。観測終了後は各trial rootに対して`record-stop` → `pull` → `cleanup` → evidence-readyの場合だけ`review`を完了してから、次のtrialを新規sessionで開始します。
 
 review verdict は `CONFIRMED`、`NOT_CONFIRMED`、`AMBIGUOUS` のいずれかです。exact device sessionを検証後に削除してもhost copyは保持されるため、そのhost copyを `afplay` で再生してから対話入力を受け付けます。verdict、signal ID、WAV name、review time、SHA-256 を同期記録した直後にmanaged raw WAVをすべて削除します。手動 copy、移動、media library / editor import、cloud sync は行いません。親 Issue へ sanitized result を転記した後、残る private trial directoryも明示削除します。
 

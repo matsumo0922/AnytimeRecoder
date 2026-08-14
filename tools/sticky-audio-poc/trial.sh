@@ -32,23 +32,61 @@ prompt_verdict() {
     done
 }
 
+launch_activity() {
+    local -a args=()
+    local key
+    for key in "${PROTOCOL_KEYS[@]}"; do args+=(--es "$key" "$(protocol_value "$key")"); done
+    adb -s "$ANDROID_SERIAL" shell am start -n "$POC_PACKAGE/$POC_ACTIVITY" "${args[@]}" >/dev/null
+}
+
 pull_session() {
     local output="$1" session="$2"
     mkdir -p "$output/device/$session"
-    device_manifest "$session" > "$output/device-manifest.txt"
-    adb -s "$ANDROID_SERIAL" exec-out run-as "$POC_PACKAGE" tar -C no_backup/sticky-audio-poc -cf - "$session" | tar -C "$output/device" -xf -
-    host_manifest "$output/device/$session" > "$output/host-manifest.txt"
+    device_manifest "$session" > "$output/device-manifest.txt" || die "device manifest retrieval failed"
+    adb -s "$ANDROID_SERIAL" exec-out run-as "$POC_PACKAGE" tar -C no_backup/sticky-audio-poc -cf - "$session" | \
+        tar -C "$output/device" -xf - || die "session pull failed"
+    host_manifest "$output/device/$session" > "$output/host-manifest.txt" || die "host manifest failed"
     diff -u "$output/device-manifest.txt" "$output/host-manifest.txt" || die "device and host name/size/hash differ"
 }
 
 verify_normal_stop() {
     local output="$1" session state dump events first second
     session="$(json_field sessionId < "$output/trial-state.json")"
-    state="$(device_state)"; [[ "$(printf '%s' "$state" | json_field active)" == False ]] || return 1
-    dump="$(service_dump)"; [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || return 1
-    events="$(session_events "$session")"; printf '%s\n' "$events" | grep -q '"eventType":"USER_STOP"' || return 1
-    first="$(device_manifest "$session")"; sleep 2; second="$(device_manifest "$session")"; [[ "$first" == "$second" ]] || return 1
+    state="$(device_state)" || return 1
+    [[ "$(printf '%s' "$state" | json_field active)" == False ]] || return 1
+    dump="$(service_dump)" || return 1
+    [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || return 1
+    events="$(session_events "$session")" || return 1
+    printf '%s\n' "$events" | grep -q '"eventType":"USER_STOP"' || return 1
+    first="$(device_manifest "$session")" || return 1
+    sleep 2
+    second="$(device_manifest "$session")" || return 1
+    [[ "$first" == "$second" ]] || return 1
     durable_append "$output/normal-stop.tsv" "$(date -u +%FT%TZ)	$session	VERIFIED"
+}
+
+remove_pulled_session() {
+    local output="$1" session="$2" state dump current
+    state="$(device_state)" || die "device state retrieval failed"
+    [[ "$(printf '%s' "$state" | json_field active)" == False ]] || die "persisted session became active"
+    dump="$(service_dump)" || die "service state retrieval failed"
+    [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || die "service or pending restart remains"
+    current="$(device_manifest "$session")" || die "device manifest retrieval failed"
+    [[ "$current" == "$(cat "$output/device-manifest.txt")" ]] || die "device snapshot changed after pull"
+    [[ "$(host_manifest "$output/device/$session")" == "$current" ]] || die "host snapshot differs before cleanup"
+    adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" rm -r -- "no_backup/sticky-audio-poc/$session" || die "device session removal failed"
+    adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c \
+        "'[ ! -e no_backup/sticky-audio-poc/$session ]'" || die "device session deletion failed"
+}
+
+wait_for_inactive_state() {
+    local deadline=$((SECONDS + 60)) state
+    while ((SECONDS <= deadline)); do
+        state="$(device_state)" || return 1
+        [[ "$(printf '%s' "$state" | json_field active)" == False ]] && return
+        sleep 1
+    done
+    return 1
 }
 
 termination_not_established() {
@@ -59,12 +97,11 @@ termination_not_established() {
         return 1
     fi
     read -r -p "Use the visible Activity or notification Stop, then press Enter: " _
-    if verify_normal_stop "$output"; then
-        session="$(json_field sessionId < "$output/trial-state.json")"
-        pull_session "$output" "$session"
-        durable_append "$output/result.tsv" "NORMAL_STOP_CLEANUP	VERIFIED_AND_PULLED"
+    session="$(json_field sessionId < "$output/trial-state.json")"
+    if (verify_normal_stop "$output" && pull_session "$output" "$session" && remove_pulled_session "$output" "$session" && delete_captured_audio "$output"); then
+        durable_append "$output/result.tsv" "NORMAL_STOP_CLEANUP	VERIFIED_AND_REMOVED"
     else
-        durable_append "$output/result.tsv" "NORMAL_STOP_CLEANUP_PENDING	NOT_VERIFIED"
+        durable_append "$output/result.tsv" "NORMAL_STOP_CLEANUP_PENDING	VERIFICATION_OR_REMOVAL_FAILED"
     fi
     return 1
 }
@@ -166,9 +203,7 @@ case "$1" in
         dump="$(service_dump)"; [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || die "prior service or pending restart remains"
         prior_state="$(optional_device_state)"
         if [[ -n "$prior_state" ]]; then [[ "$(printf '%s' "$prior_state" | json_field active)" == False ]] || die "prior active session remains"; fi
-        args=()
-        for key in "${PROTOCOL_KEYS[@]}"; do args+=(--es "$key" "$(protocol_value "$key")"); done
-        adb -s "$ANDROID_SERIAL" shell am start -n "$POC_PACKAGE/$POC_ACTIVITY" "${args[@]}" >/dev/null
+        launch_activity
         echo "Press the visible Start button, then run: $0 baseline $output"
         ;;
     baseline)
@@ -323,12 +358,16 @@ PY
     record-stop)
         output="${2:?managed trial directory required}"; load_frozen_protocol "$output"
         session="$(json_field sessionId < "$output/trial-state.json")"
-        state="$(device_state)"; [[ "$(printf '%s' "$state" | json_field active)" == False ]] || die "persisted session remains active"
         dump="$(service_dump)"; [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || die "service or pending restart remains"
-        events="$(session_events "$session")"
-        printf '%s\n' "$events" | grep -q '"eventType":"USER_STOP"' || die "normal Stop evidence is absent"
-        first="$(device_manifest "$session")"; sleep 2; second="$(device_manifest "$session")"; [[ "$first" == "$second" ]] || die "session is not quiescent"
-        durable_append "$output/normal-stop.tsv" "$(date -u +%FT%TZ)	$session	VERIFIED"
+        state="$(device_state)"
+        if [[ "$(printf '%s' "$state" | json_field active)" == True ]]; then
+            launch_activity
+            observer_pid="$(process_pid)"; [[ "$observer_pid" =~ ^[0-9]+$ ]] || die "cleanup observer PID is unavailable"
+            durable_append "$output/cleanup-observer.tsv" "$(date -u +%FT%TZ)	observerPid=$observer_pid	purpose=STOP_SURFACE"
+            read -r -p "Press Stop in the visible Activity, then press Enter: " _
+            wait_for_inactive_state || die "persisted session did not become inactive"
+        fi
+        verify_normal_stop "$output" || die "normal Stop verification failed"
         ;;
     cleanup)
         output="${2:?managed trial directory required}"; load_frozen_protocol "$output"
@@ -340,9 +379,7 @@ PY
         printf '%s\n' "$events" | grep -q '"eventType":"USER_STOP"' || die "normal Stop evidence disappeared"
         current="$(device_manifest "$session")"; sleep 2; stable="$(device_manifest "$session")"
         [[ "$current" == "$stable" ]] || die "device session changed during cleanup verification"
-        [[ "$current" == "$(cat "$output/device-manifest.txt")" ]] || die "device snapshot changed after pull"
-        [[ "$(host_manifest "$output/device/$session")" == "$current" ]] || die "host snapshot differs before cleanup"
-        adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" rm -r -- "no_backup/sticky-audio-poc/$session"
+        remove_pulled_session "$output" "$session"
         ;;
     review)
         output="${2:?managed trial directory required}"; wav="${3:?managed WAV required}"; mode="${4:?positive or negative required}"
