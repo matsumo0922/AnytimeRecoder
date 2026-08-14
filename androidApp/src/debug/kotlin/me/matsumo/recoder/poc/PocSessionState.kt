@@ -15,7 +15,6 @@ internal data class PocSessionState(
     val startedElapsedRealtimeNanos: Long,
     val deadlineNanos: Long,
     val maxPcmBytes: Long,
-    val protocol: PocProtocol,
 ) {
     fun sessionDir(context: Context): File = File(PocStateStore.root(context), sessionId).canonicalFile.also {
         check(it.parentFile == PocStateStore.root(context).canonicalFile) { "Session escaped root" }
@@ -27,7 +26,7 @@ internal object PocStateStore {
     fun root(context: Context) = File(context.noBackupFilesDir, "sticky-audio-poc")
     private fun file(context: Context) = AtomicFile(File(root(context), "session-state.json"))
 
-    fun new(context: Context, protocol: PocProtocol): PocSessionState {
+    fun new(context: Context): PocSessionState {
         val startedNanos = android.os.SystemClock.elapsedRealtimeNanos()
         return PocSessionState(
             sessionId = UUID.randomUUID().toString(),
@@ -36,7 +35,6 @@ internal object PocStateStore {
             startedElapsedRealtimeNanos = startedNanos,
             deadlineNanos = startedNanos + MAX_CAPTURE_SECONDS * 1_000_000_000L,
             maxPcmBytes = MAX_PCM_BYTES,
-            protocol = protocol,
         )
     }
 
@@ -55,8 +53,6 @@ internal object PocStateStore {
 
     fun read(context: Context): Result<PocSessionState> = runCatching {
         val json = file(context).openRead().bufferedReader().use { JSONObject(it.readText()) }
-        val protocolJson = json.getJSONObject("protocol")
-        val protocol = PocProtocol.parse(PocProtocol.keys.associateWith(protocolJson::getString)).getOrThrow()
         val sessionId = json.getString("sessionId")
         require(runCatching { UUID.fromString(sessionId).toString() == sessionId }.getOrDefault(false))
 
@@ -67,7 +63,6 @@ internal object PocStateStore {
             startedElapsedRealtimeNanos = json.getLong("startedElapsedRealtimeNanos"),
             deadlineNanos = json.getLong("deadlineNanos"),
             maxPcmBytes = json.getLong("maxPcmBytes"),
-            protocol = protocol,
         )
     }
 
@@ -85,13 +80,4 @@ private fun PocSessionState.json() = JSONObject().apply {
     put("maxPcmBytes", maxPcmBytes)
     put("sampleRate", SAMPLE_RATE)
     put("bytesPerFrame", BYTES_PER_FRAME)
-    put(
-        "protocol",
-        JSONObject(
-            protocol.normalized().lineSequence().filter(String::isNotEmpty).associate {
-                val (key, value) = it.split('=', limit = 2)
-                key to value
-            },
-        ),
-    )
 }

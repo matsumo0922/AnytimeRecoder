@@ -111,6 +111,4 @@ dependencies {
     implementation(libs.play.review)
     implementation(libs.play.update)
     implementation(libs.play.service.ads)
-
-    testImplementation(kotlin("test-junit"))
 }

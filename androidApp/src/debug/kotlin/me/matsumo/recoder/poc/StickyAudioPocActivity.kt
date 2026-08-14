@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -16,10 +18,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 
 class StickyAudioPocActivity : ComponentActivity() {
-    private lateinit var protocolStatus: TextView
     private lateinit var sessionStatus: TextView
-    private lateinit var startButton: Button
-    private var protocol: PocProtocol? = null
+    private var player: MediaPlayer? = null
     private var baselineStatus = ""
 
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -28,7 +28,6 @@ class StickyAudioPocActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        protocol = readProtocol()
         setContentView(content())
         updateBaseline("Ready")
     }
@@ -42,13 +41,12 @@ class StickyAudioPocActivity : ComponentActivity() {
         orientation = LinearLayout.VERTICAL
         setPadding(32, 48, 32, 48)
         addView(TextView(context).apply { text = "Sticky audio restart PoC" })
-        protocolStatus = TextView(context).also(::addView)
         sessionStatus = TextView(context).also(::addView)
         addView(TextView(context).apply { text = "Output: ${PocStateStore.root(this@StickyAudioPocActivity)}" })
-        startButton = Button(context).apply {
+        addView(Button(context).apply {
             text = "Start"
             setOnClickListener { startFromVisibleUserAction() }
-        }.also(::addView)
+        })
         addView(
             Button(context).apply {
                 text = "Stop"
@@ -57,9 +55,22 @@ class StickyAudioPocActivity : ComponentActivity() {
                         Intent(this@StickyAudioPocActivity, StickyAudioPocService::class.java)
                             .setAction(StickyAudioPocService.ACTION_STOP),
                     )
+                    sessionStatus.postDelayed(::updateSession, 500)
                 }
             },
         )
+        addView(
+            Button(context).apply {
+                text = "Play latest"
+                setOnClickListener { playLatest() }
+            },
+        )
+    }
+
+    override fun onDestroy() {
+        player?.release()
+        player = null
+        super.onDestroy()
     }
 
     private fun startFromVisibleUserAction() {
@@ -76,12 +87,7 @@ class StickyAudioPocActivity : ComponentActivity() {
             updateBaseline("Notification permission or channel is disabled")
             return
         }
-        val frozen = protocol ?: return
         val intent = Intent(this, StickyAudioPocService::class.java).setAction(StickyAudioPocService.ACTION_START)
-        frozen.normalized().lineSequence().filter(String::isNotEmpty).forEach { line ->
-            val (key, value) = line.split('=', limit = 2)
-            intent.putExtra(key, value)
-        }
         ContextCompat.startForegroundService(this, intent)
         updateBaseline("Start requested by user")
         sessionStatus.postDelayed(::updateSession, 500)
@@ -89,13 +95,6 @@ class StickyAudioPocActivity : ComponentActivity() {
 
     private fun updateBaseline(prefix: String) {
         createChannel()
-        val frozen = protocol
-        protocolStatus.text = if (frozen == null) {
-            "Protocol invalid: exact typed extras are required"
-        } else {
-            "Protocol hash: ${frozen.sha256()}\n${frozen.normalized()}"
-        }
-        startButton.isEnabled = frozen != null
         baselineStatus = "$prefix\n${baselineText()}"
         updateSession()
     }
@@ -104,6 +103,30 @@ class StickyAudioPocActivity : ComponentActivity() {
         val stored = PocStateStore.read(this).getOrNull()
         val stateText = stored?.let { "Session: ${it.sessionId}, active=${it.active}" } ?: "Session: none"
         sessionStatus.text = "$baselineStatus\n$stateText"
+    }
+
+    private fun playLatest() {
+        val state = PocStateStore.read(this).getOrNull()
+        val latest = state?.sessionDir(this)?.listFiles()?.toList()?.let(::finalizedWavs)
+            ?.maxByOrNull { it.lastModified() }
+        if (latest == null) {
+            updateBaseline("No finalized recording")
+            return
+        }
+
+        player?.release()
+        player = runCatching {
+            MediaPlayer.create(this, Uri.fromFile(latest)).apply {
+                setOnCompletionListener(::releasePlayer)
+                start()
+            }
+        }.getOrNull()
+        updateBaseline(if (player == null) "Playback failed" else "Playing ${latest.name}")
+    }
+
+    private fun releasePlayer(completed: MediaPlayer) {
+        completed.release()
+        if (player === completed) player = null
     }
 
     private fun baselineText(): String {
@@ -128,11 +151,4 @@ class StickyAudioPocActivity : ComponentActivity() {
             NotificationManager.IMPORTANCE_DEFAULT,
         ),
     )
-
-    private fun readProtocol(): PocProtocol? {
-        val extras = intent.extras ?: return null
-        if (extras.keySet() != PocProtocol.keys) return null
-        val values = PocProtocol.keys.associateWith { key -> extras.getString(key).orEmpty() }
-        return PocProtocol.parse(values).getOrNull()
-    }
 }
