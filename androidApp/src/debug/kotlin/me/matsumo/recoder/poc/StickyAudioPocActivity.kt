@@ -20,6 +20,7 @@ class StickyAudioPocActivity : ComponentActivity() {
     private lateinit var sessionStatus: TextView
     private lateinit var startButton: Button
     private var protocol: PocProtocol? = null
+    private var baselineStatus = ""
 
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         updateBaseline("Permission response received")
@@ -83,6 +84,7 @@ class StickyAudioPocActivity : ComponentActivity() {
         }
         ContextCompat.startForegroundService(this, intent)
         updateBaseline("Start requested by user")
+        sessionStatus.postDelayed(::updateSession, 500)
     }
 
     private fun updateBaseline(prefix: String) {
@@ -94,14 +96,14 @@ class StickyAudioPocActivity : ComponentActivity() {
             "Protocol hash: ${frozen.sha256()}\n${frozen.normalized()}"
         }
         startButton.isEnabled = frozen != null
-        sessionStatus.text = "$prefix\n${baselineText()}"
+        baselineStatus = "$prefix\n${baselineText()}"
         updateSession()
     }
 
     private fun updateSession() {
         val stored = PocStateStore.read(this).getOrNull()
         val stateText = stored?.let { "Session: ${it.sessionId}, active=${it.active}" } ?: "Session: none"
-        sessionStatus.append("\n$stateText")
+        sessionStatus.text = "$baselineStatus\n$stateText"
     }
 
     private fun baselineText(): String {
