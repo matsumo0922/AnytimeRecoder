@@ -9,8 +9,9 @@ GitHub Issue #2 で、ユーザー操作により開始した microphone foregro
 - Android debug build に限定した操作画面、microphone foreground service、`AudioRecord` による10秒 WAV chunk 保存を追加する。（agent 仮決め）
 - `START_STICKY` と null intent の再生成経路を観測し、service 復帰と実音声復帰を分けて判定する。（ユーザー確認済み）
 - 端末内 JSON Lines と host 側の試行記録に、単調時刻、PID、終了手段、終了理由、録音状態、既知信号の人間確認結果を残す。（ユーザー確認済み）
-- crash、signal、LMK、`am kill`、Task Manager Stop、force stop、reboot を別経路として、固定条件で各3回試行する。（ユーザー確認済み）
+- crash、signal、LMK、`am kill`、Task Manager Stop、force stop、reboot を別経路として、固定条件で各3回試行する。LMK は成立手順を3回試しても終了理由を証明できなければ `UNVERIFIED` で完了し、別の kill を LMK の代用にしない。（ユーザー確認済み）
 - 保存済み WAV の既知信号は自動 threshold で合否判定せず、人間の確認結果を試行記録へ残す。（ユーザー確認済み）
+- 端末側に protocol の最大録音時刻と最大 PCM bytes を保存して host 喪失時も fail-closed で停止し、host へ回収した raw WAV は判定と hash / result 記録の直後に削除する。（ユーザー確認済み）
 - AVD は実装 smoke test に限定し、PoC の実音声判断には物理 Pixel 系端末を必須とする。（ユーザー確認済み）
 - Android platform API と既存依存だけを使い、production 用の抽象化や永続化基盤は追加しない。検証には Kotlin toolchain と同じ version の test-only `kotlin-test` だけを許可する。（agent 仮決め）
 
@@ -58,6 +59,6 @@ proposal と実装はレビュー観点が異なり、実装はこの delta spec
 | AC4: WAV chunk と観測ログ | Audio evidence is stored as inspectable WAV chunks / Observations remain correlatable across process death |
 | AC5: 既知信号と negative control | Actual audio recovery is proven with a known signal / Known-signal emissions have independent timing evidence |
 | AC6: 終了成立、終了理由、service、実音声を分離 | Recorder state and platform failures are explicit / Process termination is established independently from the requested command |
-| AC7: 固定 window、初期化、各経路3回 | Trials use a repeatable protocol |
+| AC7: 固定 window、初期化、各経路3回 | Trials use a repeatable protocol。LMK は成立手順を3回試し、証明不能なら `UNVERIFIED` とする |
 | AC8: 経路別結果を親 Issue #1 へ報告 | Trial output supports the parent product decision / Product evidence requires a physical Pixel-class device |
 | AC9: 製品の自動復帰方針を判断 | Trial output supports the parent product decision |

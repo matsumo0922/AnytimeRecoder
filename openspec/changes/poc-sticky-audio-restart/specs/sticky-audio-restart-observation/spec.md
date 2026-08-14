@@ -37,7 +37,7 @@ The PoC SHALL request the applicable microphone and notification permissions and
 ### Requirement: Sticky recreation does not depend on a delivered Intent
 Trace: Issue #2 AC2。
 
-The recording Service SHALL return `START_STICKY` during an active session and SHALL attempt foreground promotion and recorder initialization when the system recreates it with a null Intent.
+The recording Service SHALL return `START_STICKY` during an active session and SHALL attempt foreground promotion and recorder initialization when the system recreates it with a null Intent, only while the persisted boot identity, capture deadline, and PCM-byte limit remain valid.
 
 #### Scenario: Recreate with null Intent
 - **WHEN** the recording process terminates after a successful Start and Android recreates the Service without a pending start command
@@ -63,10 +63,18 @@ The recording Service SHALL return `START_STICKY` during an active session and S
 - **WHEN** active=false cannot be persisted during Stop
 - **THEN** the Service still drops its framework started state and releases resources, the host verifies service absence, and no later Start is accepted by the stopping instance
 
+#### Scenario: Host disappears while capture remains active
+- **WHEN** the host process, adb transport, or network disappears and no Stop command reaches the app
+- **THEN** the Service independently stops capture no later than its persisted elapsed-realtime deadline or PCM-byte limit and does not request another sticky restart
+
+#### Scenario: Persisted state belongs to another boot
+- **WHEN** null-intent recreation reads active state whose boot count differs from the current boot
+- **THEN** the Service fails closed without opening the microphone and clears the stale active state best-effort
+
 ### Requirement: Audio evidence is stored as inspectable WAV chunks
 Trace: Issue #2 AC4。
 
-The PoC SHALL store mono 16 kHz PCM 16-bit little-endian audio in bounded WAV chunks under a no-backup internal session directory retrievable from the debuggable app with `run-as`.
+The PoC SHALL use `MediaRecorder.AudioSource.MIC` and store mono 16 kHz PCM 16-bit little-endian audio in bounded WAV chunks under a no-backup internal session directory retrievable from the debuggable app with `run-as`. The AudioRecord buffer SHALL be the larger of a valid `getMinBufferSize()` result and 100 ms of frame-aligned PCM.
 
 #### Scenario: Capture an uninterrupted chunk
 - **WHEN** recording continues for one chunk duration
@@ -75,6 +83,10 @@ The PoC SHALL store mono 16 kHz PCM 16-bit little-endian audio in bounded WAV ch
 #### Scenario: Process terminates during a chunk
 - **WHEN** the process terminates before the current chunk closes
 - **THEN** earlier `.wav` chunks remain playable and the trailing `.wav.part` is not eligible for signal confirmation
+
+#### Scenario: Audio buffer sizing is unsupported
+- **WHEN** `AudioRecord.getMinBufferSize()` returns an error for the fixed format
+- **THEN** recorder initialization fails explicitly and capture does not start with an inferred buffer size
 
 ### Requirement: Actual audio recovery is proven with a known signal
 Trace: Issue #2 AC5、AC6。
@@ -177,10 +189,14 @@ Each trial SHALL keep intended path, invoked mechanism, command exit status, pre
 - **WHEN** memory pressure terminates the process but available evidence cannot distinguish LMK from another signal kill
 - **THEN** the trial records the evidence and remains unverified as LMK
 
+#### Scenario: LMK cannot be established in three attempts
+- **WHEN** the frozen memory-pressure procedure is attempted three times without evidence establishing LMK
+- **THEN** the LMK path is completed as `UNVERIFIED`, the attempts remain in the result table, and no crash or signal kill is substituted as LMK evidence
+
 ### Requirement: Trials use a repeatable protocol
 Trace: Issue #2 AC7。
 
-The PoC protocol SHALL freeze the signal asset and playback parameters before measured trials, SHALL use screen-off and non-charging as the baseline, SHALL record adb and power state, and SHALL execute each termination path three times with a ten-minute Service / recorder restart deadline.
+The PoC protocol SHALL freeze the signal asset and playback parameters before measured trials, SHALL use screen-off and non-charging as the baseline, SHALL record adb and power state, and SHALL execute each termination mechanism three times with a ten-minute Service / recorder restart deadline. A path whose required termination reason cannot be established after three frozen attempts SHALL remain `UNVERIFIED` rather than block completion or borrow evidence from another mechanism.
 
 When recorder start is observed before the deadline, the protocol SHALL allow at most fifteen additional seconds to finalize the first ten-second WAV chunk without extending the restart deadline.
 
@@ -220,31 +236,56 @@ All permissions introduced solely for the PoC SHALL be declared only in the debu
 ### Requirement: Retrieved evidence remains outside the repository
 Trace: Issue #2 AC4〜AC6 の録音・試行証拠を安全に保持する非退行 invariant。
 
-The host tool SHALL write captured WAV, device identifiers, trial logs, and human review records only to a mode-0700 output root outside every git worktree.
+The host tool SHALL write captured WAV, device identifiers, trial logs, and human review records only to a mode-0700 directory under the canonical host temporary root, outside every git worktree and outside paths reported as host-backup targets.
 
 #### Scenario: Output root is inside a worktree
 - **WHEN** the requested output root resolves inside a git worktree
 - **THEN** the host tool refuses to start or retrieve a trial
 
 #### Scenario: Create an external trial directory
-- **WHEN** a valid repository-external output root is provided
+- **WHEN** the host tool starts and its canonical temporary root is outside every git worktree and excluded from host backup
 - **THEN** the tool creates private directories and writes no captured artifact into the source tree
+
+#### Scenario: Raw audio review completes
+- **WHEN** a human verdict, audio hash, signal ID, and result row have been durably recorded
+- **THEN** every host copy of that trial's `.wav` and `.wav.part` files is immediately deleted and their absence is verified
+
+#### Scenario: Parent result is recorded
+- **WHEN** the sanitized trial result has been transferred to the parent Issue report
+- **THEN** the remaining private host trial directory is explicitly deleted
+
+### Requirement: Protocol and session inputs remain data-only and path-contained
+Trace: Issue #2 AC5〜AC7 の再現可能な試行入力、および証拠削除の非退行 invariant。
+
+The host SHALL parse `protocol.env` without shell evaluation using the exact keys and grammars defined in the design, reject unknown, duplicate, empty, multiline, incorrectly typed, overlong, or out-of-range values, and pass only validated typed extras. The Activity SHALL repeat validation and recompute the key-sorted normalized protocol hash. Session IDs SHALL be app-generated UUIDs and every create, retrieve, and delete operation SHALL verify canonical containment directly below the fixed session root.
+
+#### Scenario: Protocol contains executable shell syntax
+- **WHEN** a protocol value contains command substitution, shell metacharacters outside its allowed value grammar, an unknown key, or a duplicate key
+- **THEN** the host rejects the protocol without executing or passing it
+
+#### Scenario: Exported Activity receives invalid extras
+- **WHEN** another caller opens the exported debug Activity with a missing, malformed, or out-of-range protocol extra
+- **THEN** the Activity does not enable Start and reports protocol validation failure
+
+#### Scenario: External value attempts to select a session path
+- **WHEN** a host argument or Activity extra contains a session name, path separator, traversal component, symlink escape, or non-UUID identifier
+- **THEN** it is not used to create, retrieve, or delete a session and no path outside the fixed root is touched
 
 ### Requirement: Trial storage remains bounded by explicit cleanup
 Trace: Issue #2 AC4、AC7 の反復試行を容量枯渇で破綻させない非退行 invariant。
 
-The host protocol SHALL verify sufficient no-backup storage before each trial and SHALL provide explicit session cleanup only after retrieved files are verified by name, size, and hash.
+The host protocol SHALL verify sufficient no-backup storage before each trial. Device cleanup SHALL be permitted only after normal Stop, Service and pending-restart absence, persisted inactive state, a stable file snapshot, and a final pull verified by name, size, and hash.
 
 #### Scenario: Available storage is insufficient
 - **WHEN** available bytes are below twice the maximum protocol capture size plus 16 MiB
 - **THEN** the measured trial does not start and the required and available byte counts are recorded
 
 #### Scenario: Retrieved session is verified
-- **WHEN** the host file list, sizes, and hashes have been recorded after retrieval
-- **THEN** an explicit cleanup command may delete only that session from the device
+- **WHEN** the session is inactive and quiescent and the final host snapshot matches the device file list, sizes, and hashes
+- **THEN** an explicit argument-safe cleanup command may delete only the canonically contained app-generated UUID session from the device
 
 #### Scenario: Retrieved session is not verified
-- **WHEN** retrieval is incomplete or verification fails
+- **WHEN** recording or pending restart remains, files are still changing, retrieval is incomplete, or verification fails
 - **THEN** the device session is retained and the tool does not delete it automatically
 
 ### Requirement: Trial output supports the parent product decision

@@ -42,9 +42,11 @@ debug manifest に exported な `StickyAudioPocActivity` と、exported では�
 
 Activity は permission grant 後に notification channel を作成し、`NotificationManager.areNotificationsEnabled()` と channel importance が measured trial の baseline を満たすことを確認してから `startForegroundService()` で Start を送る。service は直ちに microphone type の foreground notification を表示してから recorder を初期化し、通常経路では `START_STICKY` を返す。channel が録音中に無効化されても Activity の Stop は常に利用可能にする。
 
-host の `protocol.env` は Activity 起動時の extras として渡し、Activity が値と hash を表示して、ユーザーが Start 前に確認できるようにする。service は session ID、active flag、凍結済み signal protocol を Android native の `AtomicFile` で `noBackupFilesDir/sticky-audio-poc/session-state.json` に同期保存する。この保存が成功した後だけ recorder を開始し、Activity / host が baseline Start 成功として扱える event を出す。
+host の `protocol.env` は `KEY=VALUE` だけを読む data-only parser で解析し、`source`、`eval`、command substitution を使わない。固定 key allowlist と grammar は `PROTOCOL_VERSION=1`、`SIGNAL_ID=[A-Za-z0-9_-]{1,64}`、`SIGNAL_ASSET_SHA256=[0-9a-f]{64}`、`PLAYBACK_VOLUME_PERCENT=1..100`、`DISTANCE_CM=1..500`、`EMISSION_INTERVAL_MS=1000..60000` とし、未知 key、重複 key、空値、改行、grammar 違反を host が拒否する。検証済みの typed extras を受け取った Activity も同じ allowlist と範囲を再検証し、key 名順の `KEY=VALUE\n` から protocol hash を再計算して Start 前に表示する。
 
-OS 再生成で `intent == null` の場合は、`AtomicFile` から active session と凍結済み parameters を読めたときだけ Start と同じ初期化へ進む。active でない、破損している、または読めない場合は録音せず `stopSelf()` して `START_NOT_STICKY` を返す。録音形式は compile-time 定数とし、再生成時の start intent に依存させない。
+session ID は外部入力から受け取らず、Start 時に app が UUID として生成する。最大 capture は compile-time 定数の900秒とし、service は session ID、開始時 `BOOT_COUNT`、active flag、凍結済み signal protocol、`captureDeadlineElapsedRealtimeNanos`、固定 format と900秒から導出した `maxPcmBytes` を Android native の `AtomicFile` で `noBackupFilesDir/sticky-audio-poc/session-state.json` に同期保存する。この保存が成功した後だけ recorder を開始し、Activity / host が baseline Start 成功として扱える event を出す。
+
+OS 再生成で `intent == null` の場合は、`AtomicFile` から active session と凍結済み parameters を読めて、保存済み `BOOT_COUNT` が現在と一致し、deadline と byte limit を超えていないときだけ Start と同じ初期化へ進む。条件を満たさない場合は録音せず fail-closed Stop して `START_NOT_STICKY` を返す。録音 loop も deadline または累積 PCM bytes 到達を検出した時点で、現在 chunk を best-effort で確定し、理由を記録して同じ Stop へ進む。host process、adb、network の生存を録音上限の正本にしない。
 
 同一 process 内で重複した Start を受けても capture pipeline は1つだけ維持し、重複 Start を event として記録する。notification と Activity の Stop は同じ service action に集約する。Stop は in-memory の `stopRequested` を先に立て、`stopSelf()` で framework の started state を落としてから、active=false の `AtomicFile` 保存、recorder、notification の解放を best-effort で行う。active=false の保存が失敗しても resource 解放を塞がず、framework started state を先に落とした事実と host 側の service 不在確認を安全上の正本にする。`stopRequested` 後の Start は新しい service instance まで拒否し、Stop 処理は `START_NOT_STICKY` を返す。
 
@@ -52,7 +54,7 @@ foreground promotion、session evidence、`AudioRecord` 初期化、録音開始
 
 ### 3. `AudioRecord` の PCM を finalized WAV chunk にする（agent 仮決め）
 
-形式は mono / 16 kHz / PCM 16-bit little-endian、chunk は10秒を既定とする。書き込み中は provisional header を持つ `.wav.part` とし、chunk close 時に data size を確定して sync した後だけ `.wav` へ rename する。人間の成功判定には finalized `.wav` だけを使い、process 終了で残った `.wav.part` は partial evidence として sample 数だけを記録する。
+形式は `MediaRecorder.AudioSource.MIC` / mono / 16 kHz / PCM 16-bit little-endian、chunk は10秒を既定とする。`AudioRecord.getMinBufferSize()` が error を返したら開始せず、constructor / read buffer はその値と100ms分のframe-aligned PCM bytesの大きい方に固定する。書き込み中は provisional header を持つ `.wav.part` とし、chunk close 時に data size を確定して sync した後だけ `.wav` へ rename する。人間の成功判定には finalized `.wav` だけを使い、process 終了で残った `.wav.part` は partial evidence として sample 数だけを記録する。
 
 chunk 名には session ID、`BOOT_COUNT`、chunk 開始時の `elapsedRealtimeNanos`、PID、sequence を含める。encoder と muxer は使わず、標準 PCM WAV header だけを自前で確定する。
 
@@ -64,7 +66,7 @@ chunk 名には session ID、`BOOT_COUNT`、chunk 開始時の `elapsedRealtimeN
 
 ### 4. 端末内の正本は WAV と append-only JSON Lines にする（agent 仮決め）
 
-保存先は backup / device transfer 対象外の `noBackupFilesDir/sticky-audio-poc/<sessionId>/` とする。session directory には WAV chunk と process ごとの `events-<pid>-<processStartElapsed>.jsonl` を置く。debuggable application からの回収は host script が `adb exec-out run-as <package>` を使って行い、外部 storage permission は追加しない。
+保存先は backup / device transfer 対象外の `noBackupFilesDir/sticky-audio-poc/<appGeneratedUuid>/` とする。作成、回収、削除では UUID 形式と canonical path が固定 root の直下であることを毎回検証し、外部入力を path segment として採用しない。session directory には WAV chunk と process ごとの `events-<pid>-<processStartElapsed>.jsonl` を置く。debuggable application からの回収は host script が `adb exec-out run-as <package>` を使って行い、外部 storage permission は追加しない。
 
 各 event は次の共通 envelope を持つ。
 
@@ -89,7 +91,7 @@ API 29+ では recorder の audio session ID と一致する `AudioRecordingConf
 
 ### 6. host script は試行の証拠収集だけを担当する（agent 仮決め）
 
-`tools/sticky-audio-poc/` に Bash と adb を中心に使う小さな trial script と手順書を置く。script は mode 0700 で作る repository 外の明示 output root を必須入力とし、git worktree 配下を拒否する。試行 ID、端末 build、API level、adb transport、screen、charging、idle state、終了前後 PID、実行 command と exit status、command 時刻、10分の観測 window、復帰 PID、`dumpsys activity services` をその trial directory に保存する。`protocol.env` の検証済み値を Activity extras として渡し、app が記録した protocol hash と一致させる。captured WAV、device identifiers、exit logs は repository へ生成しない。
+`tools/sticky-audio-poc/` に Bash と adb を中心に使う小さな trial script と手順書を置く。script は `mktemp -d "${TMPDIR%/}/sticky-audio-poc.XXXXXX"` で canonical host temp root の下に mode 0700 の private trial directory を作り、`git worktree list --porcelain` の全 root 配下、または macOS の `tmutil isexcluded` が backup 対象と報告する path を拒否する。試行 ID、端末 build、API level、adb transport、screen、charging、idle state、終了前後 PID、実行 command と exit status、command 時刻、10分の観測 window、復帰 PID、`dumpsys activity services` をその trial directory に保存する。data-only parser で検証した `protocol.env` の typed 値を Activity extras として渡し、app が再計算した protocol hash と一致させる。captured WAV、device identifiers、exit logs は repository へ生成しない。
 
 既知信号を鳴らすたびに、host 側の独立 clock による emission epoch、signal ID、asset hash、duration を `signal-events.jsonl` に記録する。trial 開始時と終了時には adb round trip の前後で host time と device wall / elapsed time の対応点を記録し、time-correlation uncertainty を残す。WAV の capture-time range と emission event が不確実性込みで重なる場合だけ、人間の確認対象にする。
 
@@ -99,11 +101,13 @@ script は終了理由を command 名から推測しない。API 30+ では app 
 - mechanism invoked
 - observed exit reason
 
-`am kill` は FGS に対する対照経路、`am crash` は crash、許可された環境での `kill -9` は signal として分類する。LMK は memory pressure 中の試行で、端末が LMK report をサポートする場合は `REASON_LOW_MEMORY`、サポートしない場合はその制限と `REASON_SIGNALED` / `SIGKILL` を併記できたときだけ候補にする。曖昧な結果は LMK 成立と断定しない。観測 window 後に exit info 回収のため Activity を起動した PID は observer reopen として記録し、OS による service restart PID に数えない。
+`am kill` は FGS に対する対照経路、`am crash` は crash、許可された環境での `kill -9` は signal として分類する。LMK は同じ凍結手順で3回 memory pressure を試し、端末が LMK report をサポートする場合は `REASON_LOW_MEMORY`、サポートしない場合はその制限と `REASON_SIGNALED` / `SIGKILL` を併記できたときだけ成立候補にする。3回とも成立を証明できなければ経路結果を `UNVERIFIED` として PoC を完了し、別の kill で置き換えない。（ユーザー確認済み）観測 window 後に exit info 回収のため Activity を起動した PID は observer reopen として記録し、OS による service restart PID に数えない。
 
 観測 window 中は host script が固定間隔で adb transport、process、service を poll し、各 poll の成功時刻を記録する。transport 切断、poll failure、または許容間隔を超える観測欠落が1度でもあれば `HOST_OBSERVATION_LOST` として trial を無効化し、3回の有効試行に数えない。後から回収できた device log は参考証拠として残すが、欠落区間を推測で補完しない。
 
-各 trial 前に `StatFs` で no-backup storage の空き容量を記録し、PCM bytes/sec × protocol 上の最大 capture 秒数 × 2 + 16 MiB を下回る場合は trial を開始しない。回収後は host 側の file list、size、hash を確認してから、明示 cleanup command で当該 session だけを端末から削除する。production quota や自動削除機構は作らない。
+各 trial 前に `StatFs` で no-backup storage の空き容量を記録し、PCM bytes/sec × protocol 上の最大 capture 秒数 × 2 + 16 MiB を下回る場合は trial を開始しない。cleanup はユーザーが正常 Stop し、service 不在、pending restart 不在、active=false、session file list / size が連続2回の観測で不変になった後だけ許可する。その quiescent state で最終 pull を行い、端末と host の file list、size、hash が一致した immutable snapshot だけを `run-as` の引数として渡した exact UUID path から削除する。shell 展開、`eval`、glob は使わない。条件を満たさなければ端末証拠を保持する。
+
+host へ回収した `.wav` / `.wav.part` は、人間が verdict を記録し、その音声 file の hash、対応 signal ID、result row を保存した直後に明示削除する。（ユーザー確認済み）削除後に raw audio 不在を確認し、親 Issue 用の sanitized result と hash だけを残す。残る trial directory も親 Issue への転記後に明示削除する。production quota や常駐 cleanup 機構は作らない。
 
 ### 7. timeout と失敗を別の結果にする（ユーザー確認済み）
 
@@ -137,10 +141,10 @@ trial outcome は少なくとも次を区別する。
 - [10分直前の restart で最初の WAV が未完成になる] → restart deadline は動かさず、deadline 内の recorder start にだけ最大15秒の evidence-finalization grace を付け、未完成を no-signal と混同しない。
 - [同じ command が端末ごとに異なる終了理由を生む] → PID と `ApplicationExitInfo` を正とし、command 名を終了理由に変換しない。
 - [no-backup files は uninstall / clear data で消える] → 各 trial 後に `run-as` で host へ回収し、回収完了前に app data を消さない。
-- [回収した実音声が public repository に混入する] → script は git worktree 配下を output に認めず、mode 0700 の repository 外 directory へだけ保存する。source tree には protocol と手順だけを置く。
-- [adb over Wi-Fi が観測中に切断する] → poll continuity を記録し、欠落した trial は `HOST_OBSERVATION_LOST` として再試行する。
+- [回収した実音声が repository / backup / host に残留する] → canonical host temp root の mode 0700 directory だけを使い、backup 対象と判定された path を拒否する。verdict と hash / result 記録の直後に raw audio を削除し、Issue 転記後に残りの trial directory も削除する。（ユーザー確認済み）
+- [adb over Wi-Fi または host 自体が観測中に停止する] → poll continuity を記録し、欠落した trial は `HOST_OBSERVATION_LOST` とする。端末は永続化した deadline / byte limit で独立に停止するため、host 喪失で録音を無期限継続しない。
 - [foreground / recorder の途中失敗で sticky service だけ残る] → 全 stage failure を共通 fail-closed cleanup へ送り、started state と active session を落として自動再試行しない。
-- [反復試行で内部 storage が枯渇する] → trial 前の容量式で不足を拒否し、回収の file list / size / hash 確認後に session 単位で明示削除する。
+- [反復試行で内部 storage が枯渇する] → trial 前の容量式と端末側 deadline / byte limit で上限を持ち、quiesce 後の最終 snapshot 検証に成功した session だけ明示削除する。
 
 ## Migration Plan
 
@@ -153,4 +157,4 @@ trial outcome は少なくとも次を区別する。
 ## Open Questions
 
 - 物理 Pixel 系端末の model、build fingerprint、Android API level は trial 開始時に記録する実験入力であり、設計上は固定しない。AVD の結果だけでは PoC を完了しない。（ユーザー確認済み）
-- LMK を決定的に成立させる手段は対象端末と test image に依存する。成立手段を確認できない場合、その経路は `UNVERIFIED` のまま親 Issue #1 へ報告し、signal kill で置き換えない。
+- LMK を決定的に成立させる手段は対象端末と test image に依存する。凍結した成立手順を3回試しても証明できない場合、その経路は `UNVERIFIED` で完了として親 Issue #1 へ報告し、signal kill で置き換えない。（ユーザー確認済み）
