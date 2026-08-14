@@ -34,17 +34,13 @@ prompt_verdict() {
 }
 
 capture_exit_info() {
-    local output="$1" phase="$2" old_pid="$3" file="$output/exit-info-$phase.txt" matches status
+    local output="$1" phase="$2" old_pid="$3" file="$output/exit-info-$phase.txt" status
     if adb -s "$ANDROID_SERIAL" shell dumpsys activity exit-info "$POC_PACKAGE" > "$file" 2>&1; then
-        matches="$(grep -c "pid=$old_pid\|pid: $old_pid\|PID $old_pid" "$file" || true)"
-        if ((matches == 1)); then status="AVAILABLE"
-        elif ((matches == 0)); then status="UNAVAILABLE"
-        else status="AMBIGUOUS"
-        fi
+        status="$("$SCRIPT_DIR/extract-exit-info.py" "$file" "$old_pid" "$output/exit-info-$phase-old-pid.txt")"
     else
         status="UNAVAILABLE"
     fi
-    durable_append "$output/termination.tsv" "exitInfoPhase=$phase\toldPid=$old_pid\tstatus=$status\tmatches=${matches:-0}"
+    durable_append "$output/termination.tsv" "exitInfoPhase=$phase\toldPid=$old_pid\tstatus=$status"
 }
 
 poll_observation() {

@@ -34,4 +34,16 @@ rm "$events_dir/events-invalid-middle.jsonl"
 sed 's/AVAILABLE/DISCONTINUOUS/' "$events_dir/events-main.jsonl" > "$events_dir/events-discontinuous.jsonl"
 rm "$events_dir/events-main.jsonl"
 expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive
+cat > "$test_root/exit-info.txt" <<'EOF'
+ApplicationExitInfo #0:
+  pid=42
+  reason=4
+  description=pid 42 details
+ApplicationExitInfo #1:
+  pid=43
+  reason=6
+EOF
+[[ "$("$SCRIPT_DIR/extract-exit-info.py" "$test_root/exit-info.txt" 42 "$test_root/old-pid.txt")" == AVAILABLE ]]
+grep -q 'reason=4' "$test_root/old-pid.txt"
+[[ "$("$SCRIPT_DIR/extract-exit-info.py" "$test_root/exit-info.txt" 99 "$test_root/missing.txt")" == UNAVAILABLE ]]
 echo "host self-tests passed"
