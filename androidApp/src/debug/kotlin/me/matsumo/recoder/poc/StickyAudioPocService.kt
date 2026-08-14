@@ -155,7 +155,7 @@ class StickyAudioPocService : Service() {
             var totalBytes = existingPcmBytes(session)
             var sequence = finalizedWavs(sessionDir.listFiles()?.toList().orEmpty()).size
             var deliveredFrameCursor = 0L
-            val anchorTracker = TimestampAnchorTracker()
+            val anchorTracker = TimestampAnchorTracker(bufferSize / BYTES_PER_FRAME)
             while (!stopRequested.get()) {
                 val read = try {
                     atStage("AUDIO_RECORD_READ") {
@@ -175,7 +175,10 @@ class StickyAudioPocService : Service() {
                 val count = minOf(read, budget) - minOf(read, budget) % BYTES_PER_FRAME
                 if (count > 0) {
                     timestamp(audioRecord)?.also(eventWriter::anchor)?.let {
-                        anchorTracker.observe(FrameAnchor(it.framePosition, it.nanoTime))
+                        anchorTracker.observe(
+                            anchor = FrameAnchor(it.framePosition, it.nanoTime),
+                            deliveredFrame = deliveredFrameCursor + count / BYTES_PER_FRAME,
+                        )
                     }
                     val readFirstFrame = deliveredFrameCursor
                     var offset = 0
@@ -185,7 +188,7 @@ class StickyAudioPocService : Service() {
                             buffer = buffer,
                             offset = offset,
                             count = count - offset,
-                            readFirstFrame = readFirstFrame,
+                            readFrameRange = readFirstFrame until deliveredFrameCursor + count / BYTES_PER_FRAME,
                             anchorTracker = anchorTracker,
                         )
                         check(written > 0)
@@ -419,8 +422,13 @@ private fun Throwable.causeOrSelf(): Throwable = (this as? PocStageFailure)?.cau
 private class CapturedChunk(private val wav: WavChunk) {
     private var firstFramePosition: Long? = null
     private var lastFramePositionExclusive: Long? = null
-    private var mappingAnchor: FrameAnchor? = null
     private var mappingStatus = "UNAVAILABLE"
+    private var captureStartNanos: Long? = null
+    private var captureEndNanos: Long? = null
+    private var toleranceFrames = 0
+    private var toleranceNanos = 0L
+    private var startMapping: EndpointMapping? = null
+    private var endMapping: EndpointMapping? = null
 
     val pcmBytes: Int
         get() = wav.pcmBytes
@@ -432,20 +440,31 @@ private class CapturedChunk(private val wav: WavChunk) {
         buffer: ByteArray,
         offset: Int,
         count: Int,
-        readFirstFrame: Long,
+        readFrameRange: LongRange,
         anchorTracker: TimestampAnchorTracker,
     ): Int {
         val written = wav.write(buffer, offset, count)
         if (written == 0) return 0
-        val frameRange = deliveredFrameRange(readFirstFrame, offset, written)
+        val frameRange = deliveredFrameRange(readFrameRange.first, offset, written)
         val pieceFirst = frameRange.first
         val pieceLast = frameRange.last + 1
+        val readEndFrame = readFrameRange.last + 1
         val previousLast = lastFramePositionExclusive
         check(previousLast == null || previousLast == pieceFirst)
-        if (firstFramePosition == null) firstFramePosition = pieceFirst
+        if (firstFramePosition == null) {
+            firstFramePosition = pieceFirst
+            val start = anchorTracker.mapEndpoint(pieceFirst, readEndFrame)
+            captureStartNanos = start.bootNanos
+            mappingStatus = start.status
+            startMapping = start
+        }
         lastFramePositionExclusive = pieceLast
-        mappingAnchor = anchorTracker.latest
-        mappingStatus = anchorTracker.status
+        val end = anchorTracker.mapEndpoint(pieceLast, readEndFrame)
+        captureEndNanos = end.bootNanos
+        endMapping = end
+        if (mappingStatus == "AVAILABLE" || end.status == "DISCONTINUOUS") mappingStatus = end.status
+        toleranceFrames = anchorTracker.bufferFrameCount
+        toleranceNanos = anchorTracker.toleranceNanos
         return written
     }
 
@@ -456,17 +475,25 @@ private class CapturedChunk(private val wav: WavChunk) {
     fun evidence(name: String): Map<String, Any?> {
         val firstFrame = firstFramePosition
         val lastFrame = lastFramePositionExclusive
-        val anchor = mappingAnchor
-        val canMap = mappingStatus == "AVAILABLE" && firstFrame != null && lastFrame != null && anchor != null
         return mapOf(
             "name" to name,
             "pcmBytes" to pcmBytes,
             "frameAxis" to "DELIVERED_PCM_SINCE_RECORDER_START",
             "firstFramePosition" to firstFrame,
             "lastFramePositionExclusive" to lastFrame,
-            "captureStartNanos" to if (canMap) mapFrameToBootNanos(firstFrame, anchor) else null,
-            "captureEndNanos" to if (canMap) mapFrameToBootNanos(lastFrame, anchor) else null,
+            "captureStartNanos" to captureStartNanos,
+            "captureEndNanos" to captureEndNanos,
             "mappingStatus" to mappingStatus,
+            "mappingToleranceFrames" to toleranceFrames,
+            "mappingUncertaintyNanos" to toleranceNanos,
+            "mappingStartAnchorFramePosition" to startMapping?.anchor?.framePosition,
+            "mappingStartAnchorBootNanos" to startMapping?.anchor?.bootNanos,
+            "mappingStartExtrapolationFrames" to startMapping?.extrapolationFrames,
+            "mappingStartFreshnessFrames" to startMapping?.freshnessFrames,
+            "mappingEndAnchorFramePosition" to endMapping?.anchor?.framePosition,
+            "mappingEndAnchorBootNanos" to endMapping?.anchor?.bootNanos,
+            "mappingEndExtrapolationFrames" to endMapping?.extrapolationFrames,
+            "mappingEndFreshnessFrames" to endMapping?.freshnessFrames,
         )
     }
 }

@@ -9,6 +9,7 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.time.Instant
 import java.util.UUID
+import kotlin.math.abs
 
 internal const val SAMPLE_RATE = 16_000
 internal const val BYTES_PER_FRAME = 2
@@ -25,26 +26,59 @@ internal fun mapFrameToBootNanos(frame: Long, anchor: FrameAnchor): Long {
 }
 
 /** AudioTimestamp の実 anchor を read size と独立に検証する。 */
-internal class TimestampAnchorTracker {
+internal data class EndpointMapping(
+    val bootNanos: Long?,
+    val status: String,
+    val anchor: FrameAnchor? = null,
+    val extrapolationFrames: Long? = null,
+    val freshnessFrames: Long? = null,
+)
+
+internal class TimestampAnchorTracker(val bufferFrameCount: Int) {
+    init {
+        require(bufferFrameCount > 0)
+    }
+
+    val toleranceNanos = bufferFrameCount * 1_000_000_000L / SAMPLE_RATE
     var latest: FrameAnchor? = null
         private set
     var status = "UNAVAILABLE"
         private set
+    private var lastAdvanceDeliveredFrame = 0L
 
-    fun observe(anchor: FrameAnchor) {
+    fun observe(anchor: FrameAnchor, deliveredFrame: Long) {
+        require(deliveredFrame >= 0)
         val previous = latest
         val validValues = anchor.framePosition >= 0 && anchor.bootNanos >= 0
         val sameAnchor = previous != null &&
             anchor.framePosition == previous.framePosition && anchor.bootNanos == previous.bootNanos
         val bothAdvance = previous != null &&
             anchor.framePosition > previous.framePosition && anchor.bootNanos > previous.bootNanos
-        val monotonic = validValues && (previous == null || sameAnchor || bothAdvance)
-        if (!monotonic) {
+        val residual = if (bothAdvance) {
+            val frameNanos = (anchor.framePosition - checkNotNull(previous).framePosition) * 1_000_000_000L / SAMPLE_RATE
+            abs(anchor.bootNanos - previous.bootNanos - frameNanos)
+        } else {
+            0L
+        }
+        val valid = validValues && (previous == null || sameAnchor || bothAdvance) && residual <= toleranceNanos
+        if (!valid) {
             status = "DISCONTINUOUS"
             return
         }
+        if (sameAnchor) return
         latest = anchor
+        lastAdvanceDeliveredFrame = deliveredFrame
         if (status != "DISCONTINUOUS") status = "AVAILABLE"
+    }
+
+    fun mapEndpoint(frame: Long, deliveredFrame: Long): EndpointMapping {
+        val anchor = latest ?: return EndpointMapping(null, "UNAVAILABLE")
+        if (status != "AVAILABLE") return EndpointMapping(null, status, anchor)
+        val extrapolation = abs(frame - anchor.framePosition)
+        val age = deliveredFrame - lastAdvanceDeliveredFrame
+        val withinBuffer = extrapolation <= bufferFrameCount && age in 0..bufferFrameCount.toLong()
+        if (!withinBuffer) return EndpointMapping(null, "UNAVAILABLE", anchor, extrapolation, age)
+        return EndpointMapping(mapFrameToBootNanos(frame, anchor), "AVAILABLE", anchor, extrapolation, age)
     }
 }
 

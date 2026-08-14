@@ -46,17 +46,36 @@ class PocEvidenceTest {
     }
 
     @Test
-    fun timestampAnchorsAreValidatedWithoutAssumingReadBoundaries() {
-        val tracker = TimestampAnchorTracker()
-        tracker.observe(FrameAnchor(800, 2_000_000_000))
-        tracker.observe(FrameAnchor(800, 2_000_000_000))
-        tracker.observe(FrameAnchor(2_400, 2_100_000_000))
+    fun timestampJitterWithinBufferDurationIsAvailable() {
+        val tracker = TimestampAnchorTracker(bufferFrameCount = 1_600)
+        tracker.observe(FrameAnchor(0, 1_000_000_000), deliveredFrame = 0)
+        tracker.observe(FrameAnchor(1_600, 1_101_000_000), deliveredFrame = 1_600)
         assertEquals("AVAILABLE", tracker.status)
-        assertEquals(2_400, tracker.latest?.framePosition)
+        assertEquals("AVAILABLE", tracker.mapEndpoint(1_600, 1_600).status)
+    }
 
-        tracker.observe(FrameAnchor(2_399, 2_200_000_000))
+    @Test
+    fun extremeTimestampSlopeIsDiscontinuous() {
+        val tracker = TimestampAnchorTracker(bufferFrameCount = 1_600)
+        tracker.observe(FrameAnchor(0, 1_000_000_000), deliveredFrame = 0)
+        tracker.observe(FrameAnchor(16_000_000, 1_100_000_000), deliveredFrame = 1_600)
         assertEquals("DISCONTINUOUS", tracker.status)
-        assertEquals(2_400, tracker.latest?.framePosition)
+    }
+
+    @Test
+    fun repeatedTimestampDoesNotRefreshFreshness() {
+        val tracker = TimestampAnchorTracker(bufferFrameCount = 1_600)
+        val anchor = FrameAnchor(0, 1_000_000_000)
+        tracker.observe(anchor, deliveredFrame = 0)
+        tracker.observe(anchor, deliveredFrame = 1_600)
+        assertEquals("UNAVAILABLE", tracker.mapEndpoint(0, deliveredFrame = 1_601).status)
+    }
+
+    @Test
+    fun endpointOutsideBufferExtrapolationIsUnavailable() {
+        val tracker = TimestampAnchorTracker(bufferFrameCount = 1_600)
+        tracker.observe(FrameAnchor(1_600, 1_000_000_000), deliveredFrame = 1_600)
+        assertEquals("UNAVAILABLE", tracker.mapEndpoint(3_201, deliveredFrame = 1_600).status)
     }
 
     @Test

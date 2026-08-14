@@ -4,7 +4,7 @@ Android debug variant の user-visible Start から開始した microphone foreg
 
 ## Protocol
 
-`protocol.env` は固定既知信号と再生条件を表します。tool はこのファイルを shell として評価せず、6個の key を exact allowlist と grammar で解析します。Activity も typed extras を再検証し、key 順の `KEY=VALUE\n` から hash を表示します。
+`protocol.env` は固定既知信号と再生条件を表します。`prepare` はこのファイルを一度だけ data として解析し、Android と同じアルファベット順の `KEY=VALUE\n` に正規化した frozen copy と SHA-256 を private trial root に保存します。後続 command は frozen copy だけを読み、`PROTOCOL_FILE` の差し替えを拒否します。Activity も typed extras を再検証し、同じ正規化から hash を保存します。
 
 既知信号は `generate-signal.py` が mono 16 kHz PCM16 WAV として決定的に生成します。`660 Hz → 880 Hz → 660 Hz` の各200 msと、その間の100 ms無音を含むパターンです。生成物の SHA-256 は `f78463d4837a8fff066c05398a344e1897b5a62e3cb7e8780730d5488790dd82` で固定されています。
 
@@ -16,7 +16,7 @@ bash -n tools/sticky-audio-poc/*.sh
 ## Measured trial の前提
 
 1. source が clean commit で、同じ commit から debug APK を build する。
-2. `prepare` で built APK hash、installed base APK hash、package metadata、device metadata、power / screen / adb state、no-backup 空き容量を記録する。hash や metadata が一致しない場合は開始しない。
+2. `prepare` で built APK hash、installed base APK hash、package metadata、device metadata、no-backup の必要量と空き容量を記録する。hash や metadata が一致しない場合は開始せず、容量不足時は cleanup 用の retained trial root を表示する。
 3. screen off、non-charging、固定 volume / distance を成立させる。前 trial の Service、pending restart、active session が残る場合は reboot 後に baseline を作り直す。
 4. `launch` 後、人間が表示中の Activity で Start を押す。tool や adb から録音を開始しない。
 5. process death までを Start から180秒以内に成立させる。終了 command、exit status、pre/post PID、replacement PID、observer reopen PID、`ApplicationExitInfo` を別々に扱い、command 名を観測理由に読み替えない。
@@ -33,7 +33,9 @@ tools/sticky-audio-poc/trial.sh preflight "$trial_root" positive
 tools/sticky-audio-poc/trial.sh terminate-observe "$trial_root" crash positive
 ```
 
-`terminate-observe` は command return ではなく exact old PID の消滅を Start 起点180秒以内に確認してから、固定600秒の観測を開始します。replacement PID は別欄に記録し、Activity を observer として再表示しません。positive mode は protocol interval で信号を出し続け、negative mode は信号を一度も出しません。Service の再生成と `RECORDER_STARTED` は別々に判定します。
+`terminate-observe` は command return ではなく、成功した transport poll で exact old PID の消滅を Start 起点180秒以内に確認してから、固定600秒の観測を開始します。`reboot` は同じ期限内に adb reconnect と baseline からの `BOOT_COUNT` 変化を確認して boot boundary を成立させます。観測開始後の adb / event retrieval failure は空の観測へ読み替えず `HOST_OBSERVATION_LOST` です。replacement PID は別欄に記録し、Activity を observer として再表示しません。positive mode は protocol interval で信号を出し続け、negative mode は信号を一度も出しません。Service の再生成と `RECORDER_STARTED` は別々に判定します。
+
+Start 起点180秒の期限切れや old PID death / reboot boundary を成立させられない場合、tool は `TERMINATION_NOT_ESTABLISHED` を同期記録し、表示中の Activity または通知から通常 Stop を行うよう求めます。`active=false`、`USER_STOP`、Service / pending restart 不在、snapshot 安定を検証して安全に回収し、device unavailable の場合は cleanup pending を記録します。
 
 最初のreplacement PIDは専用artifactへ固定し、そのPIDの`SERVICE_START(nullIntent=true)`、`RECORDER_STARTED`、`CLIENT_SILENCED`、`FAILURE` stage/exceptionを別々に記録します。`CLIENT_SILENCED`は`TRUE`、`FALSE`、`UNSUPPORTED`、`UNAVAILABLE`、`NOT_OBSERVED`を保持し、`TRUE`は`SERVICE_RESTARTED_CLIENT_SILENCED`に分類します。
 
@@ -41,7 +43,7 @@ tools/sticky-audio-poc/trial.sh terminate-observe "$trial_root" crash positive
 
 ## Signal review と negative control
 
-終了操作前に finalized WAV のパターンを人間が確認し、positive preflight とします。negative control では同じ interval に信号を再生せず、対応 WAV に固定パターンがないことを確認します。tool は `afplay` 完了後に verdict を入力させ、positive は `CONFIRMED`、negative は `NOT_CONFIRMED` の記録がなければ終了観測へ進みません。negative の不検出は product failure ではなく control 成功です。emission ごとに host UTC / monotonic time、device clock 対応の前後値と uncertainty を trial record に残します。PCM chunk の frame range は recorder start 起点の delivered-frame cursor で記録し、`AUDIO_TIMESTAMP` の `TIMEBASE_BOOTTIME` anchor は read 境界と同一視せず独立に単調性を検証します。anchor が欠落・不連続なら、人間が音を聞けても timed signal recovery の根拠にしません。
+終了操作前に finalized WAV のパターンを人間が確認し、positive preflight とします。negative control では同じ interval に信号を再生せず、対応 WAV に固定パターンがないことを確認します。tool は `afplay` 完了後に verdict を入力させ、positive は `CONFIRMED`、negative は `NOT_CONFIRMED` の記録がなければ終了観測へ進みません。negative の不検出は product failure ではなく control 成功です。emission、preflight review、measured review は frozen protocol hash、signal ID、asset hash を記録し、analyzer が WAV event を含めて一致を検証します。PCM chunk の frame range は recorder start 起点の delivered-frame cursor で記録し、`AUDIO_TIMESTAMP` の `TIMEBASE_BOOTTIME` anchor は read 境界と同一視しません。連続 anchor の slope residual、endpoint の extrapolation と freshness は AudioRecord buffer duration / frame count を上限として検証し、tolerance と uncertainty も evidence に保存します。anchor が欠落・不連続なら、人間が音を聞けても timed signal recovery の根拠にしません。
 
 回収は app-generated UUID だけを受け付け、`adb exec-out run-as` から tool-created marker を持つ mode 0700 の canonical private host temp directory に直接展開します。全 git worktree と backup 対象 path は拒否します。process別JSONLの改行されていない不完全な最終行だけを無視し、非最終行や改行済みの不正JSONはtrialを無効にします。正常 Stop、Service / pending restart 不在、`active=false`、2回の file snapshot 安定、name / size / hash が一致する final pull の後だけ exact device session を削除します。
 

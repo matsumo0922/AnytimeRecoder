@@ -5,7 +5,6 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 
 usage() { echo "usage: ANDROID_SERIAL=<serial> $0 prepare|launch|baseline|preflight|terminate-observe|pull|record-stop|cleanup|review [args]"; }
 [[ $# -ge 1 ]] || { usage; exit 2; }
-parse_protocol "${PROTOCOL_FILE:-$SCRIPT_DIR/protocol.env}"
 command -v adb >/dev/null || die "adb is required"
 : "${ANDROID_SERIAL:?ANDROID_SERIAL is required}"
 
@@ -17,7 +16,7 @@ emit_signal() {
     afplay "$signal"
     host_after="$(python3 -c 'import time; print(time.monotonic_ns())')"
     device_after="$(device_uptime_nanos)"
-    durable_append "$output/emissions.tsv" "$host_before	$host_after	$device_before	$device_after	$PROTOCOL_SIGNAL_ID"
+    durable_append "$output/emissions.tsv" "$host_before	$host_after	$device_before	$device_after	$PROTOCOL_SIGNAL_ID	$PROTOCOL_SIGNAL_ASSET_SHA256	$FROZEN_PROTOCOL_SHA256"
 }
 
 copy_device_file() {
@@ -31,6 +30,43 @@ prompt_verdict() {
         read -r -p "Verdict (CONFIRMED / NOT_CONFIRMED / AMBIGUOUS): " verdict
         case "$verdict" in CONFIRMED|NOT_CONFIRMED|AMBIGUOUS) printf '%s\n' "$verdict"; return;; esac
     done
+}
+
+pull_session() {
+    local output="$1" session="$2"
+    mkdir -p "$output/device/$session"
+    device_manifest "$session" > "$output/device-manifest.txt"
+    adb -s "$ANDROID_SERIAL" exec-out run-as "$POC_PACKAGE" tar -C no_backup/sticky-audio-poc -cf - "$session" | tar -C "$output/device" -xf -
+    host_manifest "$output/device/$session" > "$output/host-manifest.txt"
+    diff -u "$output/device-manifest.txt" "$output/host-manifest.txt" || die "device and host name/size/hash differ"
+}
+
+verify_normal_stop() {
+    local output="$1" session state dump events first second
+    session="$(json_field sessionId < "$output/trial-state.json")"
+    state="$(device_state)"; [[ "$(printf '%s' "$state" | json_field active)" == False ]] || return 1
+    dump="$(service_dump)"; [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || return 1
+    events="$(session_events "$session")"; printf '%s\n' "$events" | grep -q '"eventType":"USER_STOP"' || return 1
+    first="$(device_manifest "$session")"; sleep 2; second="$(device_manifest "$session")"; [[ "$first" == "$second" ]] || return 1
+    durable_append "$output/normal-stop.tsv" "$(date -u +%FT%TZ)	$session	VERIFIED"
+}
+
+termination_not_established() {
+    local output="$1" reason="$2" session
+    durable_append "$output/result.tsv" "TERMINATION_NOT_ESTABLISHED	$reason"
+    if ! adb -s "$ANDROID_SERIAL" get-state >/dev/null 2>&1; then
+        durable_append "$output/result.tsv" "NORMAL_STOP_CLEANUP_PENDING	DEVICE_UNAVAILABLE"
+        return 1
+    fi
+    read -r -p "Use the visible Activity or notification Stop, then press Enter: " _
+    if verify_normal_stop "$output"; then
+        session="$(json_field sessionId < "$output/trial-state.json")"
+        pull_session "$output" "$session"
+        durable_append "$output/result.tsv" "NORMAL_STOP_CLEANUP	VERIFIED_AND_PULLED"
+    else
+        durable_append "$output/result.tsv" "NORMAL_STOP_CLEANUP_PENDING	NOT_VERIFIED"
+    fi
+    return 1
 }
 
 capture_exit_info() {
@@ -48,9 +84,15 @@ poll_observation() {
     now_seconds=$SECONDS; gap=$((now_seconds - OBS_LAST_POLL))
     ((gap <= 4)) || { durable_append "$OBS_OUTPUT/result.tsv" "HOST_OBSERVATION_LOST\tgap=$gap"; die "continuous observation was lost"; }
     dump="$(service_dump 2>&1)" || { durable_append "$OBS_OUTPUT/result.tsv" "HOST_OBSERVATION_LOST\tadb"; die "service poll failed"; }
-    pid="$(process_pid)"
+    if ! pid="$(process_pid)"; then
+        durable_append "$OBS_OUTPUT/result.tsv" "HOST_OBSERVATION_LOST\tprocess-transport"
+        die "process poll failed"
+    fi
     { date -u +%FT%TZ; echo "pid=$pid"; printf '%s\n' "$dump"; } >> "$OBS_OUTPUT/polls/continuous.log"
-    events="$(adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c "'cat no_backup/sticky-audio-poc/$OBS_SESSION/events-*.jsonl 2>/dev/null'" 2>/dev/null || true)"
+    if ! events="$(session_events "$OBS_SESSION")"; then
+        durable_append "$OBS_OUTPUT/result.tsv" "HOST_OBSERVATION_LOST\tevent-transport"
+        die "event poll failed"
+    fi
     if [[ -z "$OBS_REPLACEMENT_PID" && -n "$pid" && "$pid" != "$OBS_OLD_PID" ]]; then OBS_REPLACEMENT_PID="$pid"; fi
     if [[ -n "$OBS_REPLACEMENT_PID" ]]; then
         candidate_lines="$(printf '%s\n' "$events" | grep "\"pid\":$OBS_REPLACEMENT_PID" | grep '"eventType":"SERVICE_START"' | grep '"nullIntent":true' || true)"
@@ -71,6 +113,7 @@ poll_observation() {
 
 case "$1" in
     prepare)
+        parse_protocol "${PROTOCOL_FILE:-$SCRIPT_DIR/protocol.env}"
         [[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ]] || die "source worktree is dirty"
         apk="${2:-$REPO_ROOT/androidApp/build/outputs/apk/debug/androidApp-universal-debug.apk}"
         [[ -f "$apk" ]] || die "built debug APK is missing"
@@ -78,7 +121,13 @@ case "$1" in
         aapt="$(find "$sdk_root/build-tools" -mindepth 2 -maxdepth 2 -name aapt -type f | sort -V | tail -1)"
         [[ -x "$aapt" ]] || die "Android aapt is required for package identity"
         output="$(private_root "${POC_HOST_TEMP_ROOT:-${TMPDIR:-/tmp}}")"
+        normalized_protocol > "$output/frozen-protocol.env"
+        FROZEN_PROTOCOL_SHA256="$(protocol_sha256)"
+        printf '%s\n' "$FROZEN_PROTOCOL_SHA256" > "$output/frozen-protocol.sha256"
+        chmod 600 "$output/frozen-protocol.env" "$output/frozen-protocol.sha256"
         "$SCRIPT_DIR/generate-signal.py" "$output/known-signal.wav"
+        signal_hash="$(shasum -a 256 "$output/known-signal.wav" | awk '{print $1}')"
+        [[ "$signal_hash" == "$PROTOCOL_SIGNAL_ASSET_SHA256" ]] || { printf 'retainedTrialRoot=%s\n' "$output" >&2; die "generated signal differs from frozen asset hash"; }
         built_hash="$(shasum -a 256 "$apk" | awk '{print $1}')"
         badging="$("$aapt" dump badging "$apk" | sed -n '1p')"
         built_package="$(printf '%s\n' "$badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
@@ -107,35 +156,51 @@ case "$1" in
         } > "$output/artifact-and-device.txt"
         available_kib="$(adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" df -Pk no_backup | tail -1 | awk '{print $4}')"
         required_bytes=$((16000 * 2 * 900 * 2 + 16 * 1024 * 1024))
-        ((available_kib * 1024 >= required_bytes)) || die "insufficient no-backup storage"
+        available_bytes=$((available_kib * 1024))
+        durable_append "$output/storage.tsv" "requiredBytes=$required_bytes	availableBytes=$available_bytes"
+        ((available_bytes >= required_bytes)) || { printf 'retainedTrialRoot=%s\n' "$output" >&2; die "insufficient no-backup storage"; }
         echo "$output"
         ;;
     launch)
-        output="${2:?managed trial directory required}"; assert_managed_root "$output"
+        output="${2:?managed trial directory required}"; load_frozen_protocol "$output"
+        dump="$(service_dump)"; [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || die "prior service or pending restart remains"
+        prior_state="$(optional_device_state)"
+        if [[ -n "$prior_state" ]]; then [[ "$(printf '%s' "$prior_state" | json_field active)" == False ]] || die "prior active session remains"; fi
         args=()
         for key in "${PROTOCOL_KEYS[@]}"; do args+=(--es "$key" "$(protocol_value "$key")"); done
         adb -s "$ANDROID_SERIAL" shell am start -n "$POC_PACKAGE/$POC_ACTIVITY" "${args[@]}" >/dev/null
         echo "Press the visible Start button, then run: $0 baseline $output"
         ;;
     baseline)
-        output="${2:?managed trial directory required}"; assert_managed_root "$output"
+        output="${2:?managed trial directory required}"; load_frozen_protocol "$output"
         state="$(device_state)"
         session="$(printf '%s' "$state" | json_field sessionId)"; require_uuid "$session"
         active="$(printf '%s' "$state" | json_field active)"; [[ "$active" == True ]] || die "capture is not active"
+        app_protocol_hash="$(printf '%s' "$state" | state_protocol_sha256)"
+        require_protocol_hash "$app_protocol_hash" "$FROZEN_PROTOCOL_SHA256"
+        power_file="$output/baseline-power.txt"; battery_file="$output/baseline-battery.txt"
+        adb -s "$ANDROID_SERIAL" shell dumpsys power > "$power_file"
+        adb -s "$ANDROID_SERIAL" shell dumpsys battery > "$battery_file"
+        grep -q 'mWakefulness=Asleep\|Display Power: state=OFF' "$power_file" || die "screen must be off at baseline"
+        for source in AC USB Wireless Dock; do
+            grep -qi "${source} powered: false" "$battery_file" || die "$source charging source must be false"
+        done
         started="$(printf '%s' "$state" | json_field startedElapsedRealtimeNanos)"
         pre_pid="$(process_pid)"; [[ "$pre_pid" =~ ^[0-9]+$ ]] || die "one pre-termination PID is required"
-        now="$(device_uptime_nanos)"; ((now <= started + 180000000000)) || die "Start-origin termination budget already expired"
-        python3 - "$output/trial-state.json" "$session" "$started" "$pre_pid" <<'PY'
+        boot_count="$(adb -s "$ANDROID_SERIAL" shell settings get global boot_count | tr -d '\r')"; [[ "$boot_count" =~ ^[0-9]+$ ]] || die "boot count unavailable"
+        python3 - "$output/trial-state.json" "$session" "$started" "$pre_pid" "$boot_count" <<'PY'
 import json, os, sys
 with open(sys.argv[1], "x") as f:
-    json.dump({"sessionId":sys.argv[2], "startedDeviceNanos":int(sys.argv[3]), "prePid":int(sys.argv[4])}, f)
+    json.dump({"sessionId":sys.argv[2], "startedDeviceNanos":int(sys.argv[3]), "prePid":int(sys.argv[4]), "bootCount":int(sys.argv[5])}, f)
     f.flush(); os.fsync(f.fileno())
 PY
+        durable_append "$output/baseline.tsv" "protocolHash=$FROZEN_PROTOCOL_SHA256	signalId=$PROTOCOL_SIGNAL_ID	assetHash=$PROTOCOL_SIGNAL_ASSET_SHA256	bootCount=$boot_count	screenState=OFF	ac=false	usb=false	wireless=false	dock=false"
+        now="$(device_uptime_nanos)"; ((now <= started + 180000000000)) || termination_not_established "$output" START_BUDGET_EXPIRED
         echo "baseline recorded for session $session and PID $pre_pid"
         ;;
     preflight)
         output="${2:?managed trial directory required}"; mode="${3:?positive or negative required}"
-        assert_managed_root "$output"; [[ "$mode" == positive || "$mode" == negative ]] || die "invalid control mode"
+        load_frozen_protocol "$output"; [[ "$mode" == positive || "$mode" == negative ]] || die "invalid control mode"
         [[ -f "$output/trial-state.json" ]] || die "baseline is absent"
         session="$(json_field sessionId < "$output/trial-state.json")"
         before="$(device_manifest "$session" | awk '$3 ~ /\.wav$/ {print $3}' | sort)"
@@ -154,24 +219,27 @@ PY
             [[ -n "$event_name" ]] && copy_device_file "no_backup/sticky-audio-poc/$session/$event_name" "$preflight_dir/$event_name"
         done < <(device_manifest "$session" | awk '$3 ~ /^events-.*\.jsonl$/ {print $3}')
         original_pid="$(json_field prePid < "$output/trial-state.json")"
-        "$SCRIPT_DIR/analyze-evidence.py" "$preflight_dir" "$output/emissions.tsv" "$wav" "$mode" "$original_pid"
+        "$SCRIPT_DIR/analyze-evidence.py" "$preflight_dir" "$output/emissions.tsv" "$wav" "$mode" "$original_pid" \
+            "$FROZEN_PROTOCOL_SHA256" "$PROTOCOL_SIGNAL_ID" "$PROTOCOL_SIGNAL_ASSET_SHA256"
         afplay "$preflight_dir/$wav"
         verdict="$(prompt_verdict)"
         hash="$(shasum -a 256 "$preflight_dir/$wav" | awk '{print $1}')"
         expected="CONFIRMED"; [[ "$mode" == negative ]] && expected="NOT_CONFIRMED"
         result="FAILED"; [[ "$verdict" == "$expected" ]] && result="SUCCESS"
-        durable_append "$output/preflight-review.tsv" "$(date -u +%FT%TZ)	$mode	$wav	$hash	$verdict	$result"
+        durable_append "$output/preflight-review.tsv" "$(date -u +%FT%TZ)	$mode	$wav	$hash	$verdict	$result	$FROZEN_PROTOCOL_SHA256	$PROTOCOL_SIGNAL_ID	$PROTOCOL_SIGNAL_ASSET_SHA256"
         find "$preflight_dir" -type f \( -name '*.wav' -o -name '*.wav.part' \) -delete
         [[ "$result" == SUCCESS ]] || die "$mode preflight verdict must be $expected"
         ;;
     terminate-observe)
         output="${2:?managed trial directory required}"; mechanism="${3:?mechanism required}"; mode="${4:?positive or negative required}"
-        assert_managed_root "$output"; [[ "$mode" == positive || "$mode" == negative ]] || die "invalid control mode"
-        awk -F '\t' -v mode="$mode" '$2 == mode && $6 == "SUCCESS" { found=1 } END { exit !found }' \
+        load_frozen_protocol "$output"; [[ "$mode" == positive || "$mode" == negative ]] || die "invalid control mode"
+        awk -F '\t' -v mode="$mode" -v protocol="$FROZEN_PROTOCOL_SHA256" -v signal="$PROTOCOL_SIGNAL_ID" \
+            -v asset="$PROTOCOL_SIGNAL_ASSET_SHA256" \
+            '$2 == mode && $6 == "SUCCESS" && $7 == protocol && $8 == signal && $9 == asset { found=1 } END { exit !found }' \
             "$output/preflight-review.tsv" || die "successful $mode preflight is required"
         started="$(json_field startedDeviceNanos < "$output/trial-state.json")"; old_pid="$(json_field prePid < "$output/trial-state.json")"
         now="$(device_uptime_nanos)"; remaining=$(((started + 180000000000 - now) / 1000000000))
-        ((remaining > 0)) || { durable_append "$output/result.tsv" "TERMINATION_NOT_ESTABLISHED	START_BUDGET_EXPIRED"; die "Start-origin death budget expired"; }
+        ((remaining > 0)) || termination_not_established "$output" START_BUDGET_EXPIRED
         status=0
         case "$mechanism" in
             crash) adb -s "$ANDROID_SERIAL" shell am crash "$POC_PACKAGE" || status=$? ;;
@@ -183,15 +251,37 @@ PY
             task-manager-stop) echo "Use the device Task Manager Stop UI now." ;;
             *) die "unsupported mechanism" ;;
         esac
-        command_post_pid="$(process_pid)"
+        if [[ "$mechanism" == reboot ]]; then
+            command_post_pid="EXPECTED_ADB_DISCONNECT"
+        elif ! command_post_pid="$(process_pid)"; then
+            command_post_pid="TRANSPORT_UNAVAILABLE"
+        fi
         durable_append "$output/termination.tsv" "commandTime=$(date -u +%FT%TZ)	mechanism=$mechanism	commandStatus=$status	oldPid=$old_pid	commandPostPid=$command_post_pid"
         deadline=$((SECONDS + remaining)); dead=0
-        while ((SECONDS <= deadline)); do
-            current="$(process_pid)"
-            [[ " $current " != *" $old_pid "* ]] && { dead=1; break; }
-            sleep 1
-        done
-        ((dead == 1)) || { durable_append "$output/result.tsv" "TERMINATION_NOT_ESTABLISHED	OLD_PID_PRESENT"; die "old PID did not disappear"; }
+        if [[ "$mechanism" == reboot ]]; then
+            baseline_boot_count="$(json_field bootCount < "$output/trial-state.json")"
+            while ((SECONDS <= deadline)); do
+                if adb -s "$ANDROID_SERIAL" get-state >/dev/null 2>&1; then
+                    current_boot_count="$(adb -s "$ANDROID_SERIAL" shell settings get global boot_count 2>/dev/null | tr -d '\r')"
+                    if [[ "$current_boot_count" =~ ^[0-9]+$ && "$current_boot_count" != "$baseline_boot_count" ]]; then
+                        dead=1
+                        durable_append "$output/termination.tsv" "rebootBoundary=VERIFIED	baselineBootCount=$baseline_boot_count	currentBootCount=$current_boot_count"
+                        break
+                    fi
+                fi
+                sleep 1
+            done
+            ((dead == 1)) || termination_not_established "$output" REBOOT_BOUNDARY_NOT_ESTABLISHED
+        else
+            while ((SECONDS <= deadline)); do
+                if ! current="$(process_pid)"; then
+                    termination_not_established "$output" PROCESS_POLL_TRANSPORT_FAILURE
+                fi
+                [[ " $current " != *" $old_pid "* ]] && { dead=1; break; }
+                sleep 1
+            done
+            ((dead == 1)) || termination_not_established "$output" OLD_PID_PRESENT
+        fi
         capture_exit_info "$output" after-death "$old_pid"
         durable_append "$output/termination.tsv" "observerReopenPid=NOT_USED_DUMPSYS"
 
@@ -226,31 +316,27 @@ PY
         durable_append "$output/result.tsv" "OUTCOME	$outcome"
         ;;
     pull)
-        output="${2:?managed trial directory required}"; assert_managed_root "$output"
+        output="${2:?managed trial directory required}"; load_frozen_protocol "$output"
         session="$(json_field sessionId < "$output/trial-state.json")"; require_uuid "$session"
-        mkdir -p "$output/device/$session"
-        device_manifest "$session" > "$output/device-manifest.txt"
-        adb -s "$ANDROID_SERIAL" exec-out run-as "$POC_PACKAGE" tar -C no_backup/sticky-audio-poc -cf - "$session" | tar -C "$output/device" -xf -
-        host_manifest "$output/device/$session" > "$output/host-manifest.txt"
-        diff -u "$output/device-manifest.txt" "$output/host-manifest.txt" || die "device and host name/size/hash differ"
+        pull_session "$output" "$session"
         ;;
     record-stop)
-        output="${2:?managed trial directory required}"; assert_managed_root "$output"
+        output="${2:?managed trial directory required}"; load_frozen_protocol "$output"
         session="$(json_field sessionId < "$output/trial-state.json")"
         state="$(device_state)"; [[ "$(printf '%s' "$state" | json_field active)" == False ]] || die "persisted session remains active"
-        dump="$(service_dump 2>&1 || true)"; [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || die "service or pending restart remains"
-        events="$(adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c "'cat no_backup/sticky-audio-poc/$session/events-*.jsonl'" 2>/dev/null)"
+        dump="$(service_dump)"; [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || die "service or pending restart remains"
+        events="$(session_events "$session")"
         printf '%s\n' "$events" | grep -q '"eventType":"USER_STOP"' || die "normal Stop evidence is absent"
         first="$(device_manifest "$session")"; sleep 2; second="$(device_manifest "$session")"; [[ "$first" == "$second" ]] || die "session is not quiescent"
         durable_append "$output/normal-stop.tsv" "$(date -u +%FT%TZ)	$session	VERIFIED"
         ;;
     cleanup)
-        output="${2:?managed trial directory required}"; assert_managed_root "$output"
+        output="${2:?managed trial directory required}"; load_frozen_protocol "$output"
         session="$(json_field sessionId < "$output/trial-state.json")"; require_uuid "$session"
         [[ -s "$output/normal-stop.tsv" ]] || die "verified normal Stop is absent"
         state="$(device_state)"; [[ "$(printf '%s' "$state" | json_field active)" == False ]] || die "persisted session became active"
-        dump="$(service_dump 2>&1 || true)"; [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || die "service or pending restart remains"
-        events="$(adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c "'cat no_backup/sticky-audio-poc/$session/events-*.jsonl'" 2>/dev/null)"
+        dump="$(service_dump)"; [[ "$dump" != *"$POC_SERVICE"* && "$dump" != *"Restarting"* ]] || die "service or pending restart remains"
+        events="$(session_events "$session")"
         printf '%s\n' "$events" | grep -q '"eventType":"USER_STOP"' || die "normal Stop evidence disappeared"
         current="$(device_manifest "$session")"; sleep 2; stable="$(device_manifest "$session")"
         [[ "$current" == "$stable" ]] || die "device session changed during cleanup verification"
@@ -260,17 +346,18 @@ PY
         ;;
     review)
         output="${2:?managed trial directory required}"; wav="${3:?managed WAV required}"; mode="${4:?positive or negative required}"
-        assert_managed_root "$output"; canonical_wav="$(cd "$(dirname "$wav")" && pwd -P)/$(basename "$wav")"
+        load_frozen_protocol "$output"; canonical_wav="$(cd "$(dirname "$wav")" && pwd -P)/$(basename "$wav")"
         [[ "$canonical_wav" == "$output/device/"* && "$canonical_wav" == *.wav ]] || die "WAV is outside managed capture root"
         session="$(json_field sessionId < "$output/trial-state.json")"
         awk -F '\t' '$1 == "OUTCOME" && $2 == "RESTART_EVIDENCE_READY_FOR_REVIEW" { found=1 } END { exit !found }' \
             "$output/result.tsv" || die "trial is not ready for measured review"
         replacement_pid="$(tail -1 "$output/replacement-pid.txt")"
         [[ "$replacement_pid" =~ ^[0-9]+$ ]] || die "observed replacement PID is unavailable"
-        "$SCRIPT_DIR/analyze-evidence.py" "$output/device/$session" "$output/emissions.tsv" "$(basename "$wav")" "$mode" "$replacement_pid"
+        "$SCRIPT_DIR/analyze-evidence.py" "$output/device/$session" "$output/emissions.tsv" "$(basename "$wav")" "$mode" "$replacement_pid" \
+            "$FROZEN_PROTOCOL_SHA256" "$PROTOCOL_SIGNAL_ID" "$PROTOCOL_SIGNAL_ASSET_SHA256"
         afplay "$canonical_wav"
         verdict="$(prompt_verdict)"
-        durable_append "$output/human-review.tsv" "$(date -u +%FT%TZ)	$mode	$(basename "$wav")	$(shasum -a 256 "$canonical_wav" | awk '{print $1}')	$verdict"
+        durable_append "$output/human-review.tsv" "$(date -u +%FT%TZ)	$mode	$(basename "$wav")	$(shasum -a 256 "$canonical_wav" | awk '{print $1}')	$verdict	$FROZEN_PROTOCOL_SHA256	$PROTOCOL_SIGNAL_ID	$PROTOCOL_SIGNAL_ASSET_SHA256"
         if [[ "$mode" == negative ]]; then
             case "$verdict" in
                 NOT_CONFIRMED) outcome="NEGATIVE_CONTROL_PASSED" ;;

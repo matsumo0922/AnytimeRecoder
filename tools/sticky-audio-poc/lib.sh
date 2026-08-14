@@ -43,11 +43,6 @@ decimal_range() {
     [[ "$value" =~ ^[0-9]+$ ]] && ((10#$value >= minimum && 10#$value <= maximum))
 }
 
-protocol_extras() {
-    local key
-    for key in "${PROTOCOL_KEYS[@]}"; do printf '%s\0%s\0%s\0' --es "$key" "$(protocol_value "$key")"; done
-}
-
 protocol_value() {
     case "$1" in
         PROTOCOL_VERSION) printf '%s' "$PROTOCOL_VERSION" ;;
@@ -58,6 +53,35 @@ protocol_value() {
         EMISSION_INTERVAL_MS) printf '%s' "$PROTOCOL_EMISSION_INTERVAL_MS" ;;
         *) die "unknown protocol key" ;;
     esac
+}
+
+normalized_protocol() {
+    printf 'DISTANCE_CM=%s\n' "$PROTOCOL_DISTANCE_CM"
+    printf 'EMISSION_INTERVAL_MS=%s\n' "$PROTOCOL_EMISSION_INTERVAL_MS"
+    printf 'PLAYBACK_VOLUME_PERCENT=%s\n' "$PROTOCOL_PLAYBACK_VOLUME_PERCENT"
+    printf 'PROTOCOL_VERSION=%s\n' "$PROTOCOL_VERSION"
+    printf 'SIGNAL_ASSET_SHA256=%s\n' "$PROTOCOL_SIGNAL_ASSET_SHA256"
+    printf 'SIGNAL_ID=%s\n' "$PROTOCOL_SIGNAL_ID"
+}
+
+protocol_sha256() { normalized_protocol | shasum -a 256 | awk '{print $1}'; }
+require_protocol_hash() { [[ "$1" == "$2" ]] || die "protocol hash mismatch"; }
+
+load_frozen_protocol() {
+    local output="$1" actual expected
+    assert_managed_root "$output"
+    [[ -z "${PROTOCOL_FILE:-}" ]] || die "PROTOCOL_FILE is accepted only by prepare"
+    parse_protocol "$output/frozen-protocol.env"
+    actual="$(protocol_sha256)"; expected="$(cat "$output/frozen-protocol.sha256")"
+    require_protocol_hash "$actual" "$expected"
+    FROZEN_PROTOCOL_SHA256="$actual"
+}
+
+state_protocol_sha256() {
+    python3 -c 'import hashlib,json,sys
+p=json.load(sys.stdin)["protocol"]
+text="".join(f"{key}={p[key]}\n" for key in sorted(p))
+print(hashlib.sha256(text.encode()).hexdigest())'
 }
 
 require_uuid() { [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] || die "invalid app-generated UUID"; }
@@ -113,6 +137,11 @@ PY
 json_field() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 
 device_state() { adb -s "$ANDROID_SERIAL" exec-out run-as "$POC_PACKAGE" cat no_backup/sticky-audio-poc/session-state.json | tr -d '\r'; }
+optional_device_state() {
+    adb -s "$ANDROID_SERIAL" get-state >/dev/null
+    adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c \
+        "'[ ! -e no_backup/sticky-audio-poc/session-state.json ] || cat no_backup/sticky-audio-poc/session-state.json'" | tr -d '\r'
+}
 device_uptime_nanos() { adb -s "$ANDROID_SERIAL" shell cat /proc/uptime | python3 -c 'import sys; print(int(float(sys.stdin.read().split()[0])*1_000_000_000))'; }
 
 device_manifest() {
@@ -140,4 +169,15 @@ device_snapshot() {
 }
 
 service_dump() { adb -s "$ANDROID_SERIAL" shell dumpsys activity services "$POC_PACKAGE/$POC_SERVICE"; }
-process_pid() { adb -s "$ANDROID_SERIAL" shell pidof "$POC_PACKAGE" 2>/dev/null | tr -d '\r' || true; }
+process_pid() {
+    adb -s "$ANDROID_SERIAL" get-state >/dev/null
+    adb -s "$ANDROID_SERIAL" shell sh -c "'pidof $POC_PACKAGE || [ \$? -eq 1 ]'" | tr -d '\r'
+}
+
+session_events() {
+    local session="$1"
+    require_uuid "$session"
+    adb -s "$ANDROID_SERIAL" get-state >/dev/null
+    adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c \
+        "'set -- no_backup/sticky-audio-poc/$session/events-*.jsonl; [ -e \"\$1\" ] || exit 0; cat \"\$@\"'" | tr -d '\r'
+}
