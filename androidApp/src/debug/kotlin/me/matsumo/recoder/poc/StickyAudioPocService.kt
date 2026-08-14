@@ -32,6 +32,10 @@ import kotlin.math.max
 /** Sticky 再生成と録音証拠を debug variant 内で観測する Service。 */
 class StickyAudioPocService : Service() {
     private val stopRequested = AtomicBoolean(false)
+    private val cleanupDone = AtomicBoolean(false)
+
+    @Volatile
+    private var stopReason = "USER_STOP"
 
     @Volatile
     private var captureThread: Thread? = null
@@ -150,11 +154,17 @@ class StickyAudioPocService : Service() {
             val buffer = ByteArray(bufferSize)
             var totalBytes = existingPcmBytes(session)
             var sequence = finalizedWavs(sessionDir.listFiles()?.toList().orEmpty()).size
-            var previousLastFrame: Long? = null
+            var deliveredFrameCursor = 0L
+            val anchorTracker = TimestampAnchorTracker()
             while (!stopRequested.get()) {
-                val read = atStage("AUDIO_RECORD_READ") {
-                    audioRecord.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
-                        .also { check(it >= 0) { "AudioRecord.read failed: $it" } }
+                val read = try {
+                    atStage("AUDIO_RECORD_READ") {
+                        audioRecord.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                            .also { check(it >= 0) { "AudioRecord.read failed: $it" } }
+                    }
+                } catch (failure: Throwable) {
+                    if (stopRequested.get()) break
+                    throw failure
                 }
                 val budget = (session.maxPcmBytes - totalBytes).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 if (SystemClock.elapsedRealtimeNanos() >= session.deadlineNanos || budget <= 0) {
@@ -164,29 +174,45 @@ class StickyAudioPocService : Service() {
 
                 val count = minOf(read, budget) - minOf(read, budget) % BYTES_PER_FRAME
                 if (count > 0) {
-                    val anchor = timestamp(audioRecord)?.also(eventWriter::anchor)?.let {
-                        FrameAnchor(it.framePosition, it.nanoTime)
+                    timestamp(audioRecord)?.also(eventWriter::anchor)?.let {
+                        anchorTracker.observe(FrameAnchor(it.framePosition, it.nanoTime))
                     }
-                    val range = readFrameRange(count, anchor, previousLastFrame)
-                    previousLastFrame = anchor?.framePosition
+                    val readFirstFrame = deliveredFrameCursor
                     var offset = 0
                     while (offset < count) {
                         val chunk = currentChunk ?: openChunk(session, sessionDir, sequence++).also { currentChunk = it }
-                        val written = chunk.write(buffer, offset, count - offset, range)
+                        val written = chunk.write(
+                            buffer = buffer,
+                            offset = offset,
+                            count = count - offset,
+                            readFirstFrame = readFirstFrame,
+                            anchorTracker = anchorTracker,
+                        )
                         check(written > 0)
                         offset += written
                         totalBytes += written
                         if (chunk.remainingBytes == 0) finalizeChunk(eventWriter)
                     }
+                    deliveredFrameCursor += count / BYTES_PER_FRAME
                 }
                 if (count < read || totalBytes >= session.maxPcmBytes) {
                     stopForLimit("BYTE_LIMIT")
                     break
                 }
             }
-            if (!stopRequested.get()) stopCapture("CAPTURE_LOOP_ENDED")
+            if (!stopRequested.get()) {
+                requestStopFromCapture("CAPTURE_LOOP_ENDED", session)
+            } else {
+                finishCapture(stopReason)
+            }
         } catch (failure: Throwable) {
-            failClosed(failure.stage(), failure.causeOrSelf(), session)
+            if (stopRequested.get()) {
+                finishCapture(stopReason)
+            } else {
+                failClosed(failure.stage(), failure.causeOrSelf(), session)
+            }
+        } finally {
+            captureThread = null
         }
     }
 
@@ -212,10 +238,26 @@ class StickyAudioPocService : Service() {
     }
 
     private fun stopForLimit(reason: String) {
+        stopReason = reason
         stopRequested.set(true)
         stopSelf()
         releaseRecorderFirst()
-        persistedState()?.let { runCatching { PocStateStore.deactivate(this, it) } }
+        val session = persistedState()
+        session?.let { runCatching { PocStateStore.deactivate(this, it) } }
+        finishCapture(reason)
+    }
+
+    private fun requestStopFromCapture(reason: String, session: PocSessionState) {
+        stopReason = reason
+        stopRequested.set(true)
+        stopSelf()
+        releaseRecorderFirst()
+        runCatching { PocStateStore.deactivate(this, session) }
+        finishCapture(reason)
+    }
+
+    private fun finishCapture(reason: String) {
+        if (!cleanupDone.compareAndSet(false, true)) return
         val finalizeFailure = runCatching {
             currentChunk?.let { chunk ->
                 currentChunk = null
@@ -234,23 +276,29 @@ class StickyAudioPocService : Service() {
 
     private fun stopCapture(reason: String) {
         if (!stopRequested.compareAndSet(false, true)) return
+        stopReason = reason
         stopSelf()
         releaseRecorderFirst()
-        persistedState()?.let { runCatching { PocStateStore.deactivate(this, it) } }
-        val finalizeFailure = runCatching {
-            currentChunk?.let { chunk ->
-                currentChunk = null
-                val file = chunk.finalizeFile()
-                writer?.write("CHUNK_FINALIZED", critical = true, fields = chunk.evidence(file.name))
-            }
-        }.exceptionOrNull()
-        if (finalizeFailure != null) {
-            failClosed("WAV_FINALIZE", finalizeFailure, state)
-            return
+        val session = persistedState()?.takeIf { stopState ->
+            stopState.active && stopState.bootCount == runCatching { PocStateStore.bootCount(this) }.getOrNull()
         }
-        writer?.write(reason, critical = true)
-        writer?.close()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        session?.let { runCatching { PocStateStore.deactivate(this, it) } }
+        if (writer == null && session != null) {
+            writer = runCatching {
+                PocEventWriter(session.sessionDir(this), session.sessionId, session.protocol.sha256(), session.bootCount)
+            }.getOrNull()
+            state = session
+        }
+        val thread = captureThread
+        if (thread != null && thread !== Thread.currentThread()) {
+            thread.join(CAPTURE_JOIN_MILLIS)
+            if (thread.isAlive) {
+                Log.e(TAG, "Capture thread did not stop; leaving partial evidence for recovery")
+                return
+            }
+        } else {
+            finishCapture(reason)
+        }
     }
 
     private fun failClosed(
@@ -347,6 +395,7 @@ class StickyAudioPocService : Service() {
         const val ACTION_START = "me.matsumo.recoder.poc.START"
         const val ACTION_STOP = "me.matsumo.recoder.poc.STOP"
         const val CHANNEL_ID = "sticky-audio-poc"
+        private const val CAPTURE_JOIN_MILLIS = 5_000L
         private const val NOTIFICATION_ID = 29021
         private const val TAG = "StickyAudioPoc"
     }
@@ -370,9 +419,8 @@ private fun Throwable.causeOrSelf(): Throwable = (this as? PocStageFailure)?.cau
 private class CapturedChunk(private val wav: WavChunk) {
     private var firstFramePosition: Long? = null
     private var lastFramePositionExclusive: Long? = null
-    private var captureStartNanos: Long? = null
-    private var captureEndNanos: Long? = null
-    private var mappingStatus = "AVAILABLE"
+    private var mappingAnchor: FrameAnchor? = null
+    private var mappingStatus = "UNAVAILABLE"
 
     val pcmBytes: Int
         get() = wav.pcmBytes
@@ -384,28 +432,20 @@ private class CapturedChunk(private val wav: WavChunk) {
         buffer: ByteArray,
         offset: Int,
         count: Int,
-        range: ReadFrameRange,
+        readFirstFrame: Long,
+        anchorTracker: TimestampAnchorTracker,
     ): Int {
         val written = wav.write(buffer, offset, count)
         if (written == 0) return 0
-        if (range.mappingStatus != "AVAILABLE") {
-            mappingStatus = range.mappingStatus
-            return written
-        }
-
-        val readFirst = checkNotNull(range.firstFramePosition)
-        val pieceFirst = readFirst + offset / BYTES_PER_FRAME
-        val pieceLast = pieceFirst + written / BYTES_PER_FRAME
+        val frameRange = deliveredFrameRange(readFirstFrame, offset, written)
+        val pieceFirst = frameRange.first
+        val pieceLast = frameRange.last + 1
         val previousLast = lastFramePositionExclusive
-        if (previousLast != null && previousLast != pieceFirst) mappingStatus = "DISCONTINUOUS"
-        if (firstFramePosition == null) {
-            firstFramePosition = pieceFirst
-            captureStartNanos = checkNotNull(range.captureStartNanos) +
-                offset / BYTES_PER_FRAME * 1_000_000_000L / SAMPLE_RATE
-        }
+        check(previousLast == null || previousLast == pieceFirst)
+        if (firstFramePosition == null) firstFramePosition = pieceFirst
         lastFramePositionExclusive = pieceLast
-        captureEndNanos = checkNotNull(range.captureStartNanos) +
-            (offset / BYTES_PER_FRAME + written / BYTES_PER_FRAME) * 1_000_000_000L / SAMPLE_RATE
+        mappingAnchor = anchorTracker.latest
+        mappingStatus = anchorTracker.status
         return written
     }
 
@@ -413,13 +453,20 @@ private class CapturedChunk(private val wav: WavChunk) {
 
     fun closePartial() = wav.closePartial()
 
-    fun evidence(name: String): Map<String, Any?> = mapOf(
-        "name" to name,
-        "pcmBytes" to pcmBytes,
-        "firstFramePosition" to firstFramePosition,
-        "lastFramePositionExclusive" to lastFramePositionExclusive,
-        "captureStartNanos" to captureStartNanos,
-        "captureEndNanos" to captureEndNanos,
-        "mappingStatus" to mappingStatus,
-    )
+    fun evidence(name: String): Map<String, Any?> {
+        val firstFrame = firstFramePosition
+        val lastFrame = lastFramePositionExclusive
+        val anchor = mappingAnchor
+        val canMap = mappingStatus == "AVAILABLE" && firstFrame != null && lastFrame != null && anchor != null
+        return mapOf(
+            "name" to name,
+            "pcmBytes" to pcmBytes,
+            "frameAxis" to "DELIVERED_PCM_SINCE_RECORDER_START",
+            "firstFramePosition" to firstFrame,
+            "lastFramePositionExclusive" to lastFrame,
+            "captureStartNanos" to if (canMap) mapFrameToBootNanos(firstFrame, anchor) else null,
+            "captureEndNanos" to if (canMap) mapFrameToBootNanos(lastFrame, anchor) else null,
+            "mappingStatus" to mappingStatus,
+        )
+    }
 }

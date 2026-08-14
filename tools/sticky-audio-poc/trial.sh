@@ -25,6 +25,50 @@ copy_device_file() {
     adb -s "$ANDROID_SERIAL" exec-out run-as "$POC_PACKAGE" cat "$remote" > "$local_file"
 }
 
+prompt_verdict() {
+    local verdict
+    while true; do
+        read -r -p "Verdict (CONFIRMED / NOT_CONFIRMED / AMBIGUOUS): " verdict
+        case "$verdict" in CONFIRMED|NOT_CONFIRMED|AMBIGUOUS) printf '%s\n' "$verdict"; return;; esac
+    done
+}
+
+capture_exit_info() {
+    local output="$1" phase="$2" old_pid="$3" file="$output/exit-info-$phase.txt" matches status
+    if adb -s "$ANDROID_SERIAL" shell dumpsys activity exit-info "$POC_PACKAGE" > "$file" 2>&1; then
+        matches="$(grep -c "pid=$old_pid\|pid: $old_pid\|PID $old_pid" "$file" || true)"
+        if ((matches == 1)); then status="AVAILABLE"
+        elif ((matches == 0)); then status="UNAVAILABLE"
+        else status="AMBIGUOUS"
+        fi
+    else
+        status="UNAVAILABLE"
+    fi
+    durable_append "$output/termination.tsv" "exitInfoPhase=$phase\toldPid=$old_pid\tstatus=$status\tmatches=${matches:-0}"
+}
+
+poll_observation() {
+    local now_seconds gap dump pid events candidate_lines
+    now_seconds=$SECONDS; gap=$((now_seconds - OBS_LAST_POLL))
+    ((gap <= 4)) || { durable_append "$OBS_OUTPUT/result.tsv" "HOST_OBSERVATION_LOST\tgap=$gap"; die "continuous observation was lost"; }
+    dump="$(service_dump 2>&1)" || { durable_append "$OBS_OUTPUT/result.tsv" "HOST_OBSERVATION_LOST\tadb"; die "service poll failed"; }
+    pid="$(process_pid)"
+    { date -u +%FT%TZ; echo "pid=$pid"; printf '%s\n' "$dump"; } >> "$OBS_OUTPUT/polls/continuous.log"
+    events="$(adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c "'cat no_backup/sticky-audio-poc/$OBS_SESSION/events-*.jsonl 2>/dev/null'" 2>/dev/null || true)"
+    if [[ -z "$OBS_REPLACEMENT_PID" && -n "$pid" && "$pid" != "$OBS_OLD_PID" ]]; then OBS_REPLACEMENT_PID="$pid"; fi
+    if [[ -n "$OBS_REPLACEMENT_PID" ]]; then
+        candidate_lines="$(printf '%s\n' "$events" | grep "\"pid\":$OBS_REPLACEMENT_PID" | grep '"eventType":"SERVICE_START"' | grep '"nullIntent":true' || true)"
+        [[ -n "$candidate_lines" ]] && OBS_SERVICE_RESTART=1
+        printf '%s\n' "$events" | grep "\"pid\":$OBS_REPLACEMENT_PID" | grep -q '"eventType":"RECORDER_STARTED"' && OBS_RECORDER_RESTART=1
+        printf '%s\n' "$events" | grep "\"pid\":$OBS_REPLACEMENT_PID" | grep -q '"eventType":"CHUNK_FINALIZED"' && OBS_FINALIZED=1
+    fi
+    if [[ "$OBS_MODE" == positive && $SECONDS -ge $OBS_NEXT_EMIT ]]; then
+        emit_signal "$OBS_OUTPUT"
+        OBS_NEXT_EMIT=$((SECONDS + PROTOCOL_EMISSION_INTERVAL_MS / 1000))
+    fi
+    OBS_LAST_POLL=$SECONDS
+}
+
 case "$1" in
     prepare)
         [[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ]] || die "source worktree is dirty"
@@ -90,7 +134,7 @@ PY
         echo "baseline recorded for session $session and PID $pre_pid"
         ;;
     preflight)
-        output="${2:?managed trial directory required}"; mode="${3:?positive or negative required}"; verdict="${4:?verdict required}"
+        output="${2:?managed trial directory required}"; mode="${3:?positive or negative required}"
         assert_managed_root "$output"; [[ "$mode" == positive || "$mode" == negative ]] || die "invalid control mode"
         [[ -f "$output/trial-state.json" ]] || die "baseline is absent"
         session="$(json_field sessionId < "$output/trial-state.json")"
@@ -104,17 +148,26 @@ PY
             sleep 1
         done
         [[ -n "$wav" ]] || die "no finalized preflight WAV"
-        mkdir -p "$output/preflight"
-        copy_device_file "no_backup/sticky-audio-poc/$session/$wav" "$output/preflight/$wav"
-        adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c "'cat no_backup/sticky-audio-poc/$session/events-*.jsonl'" > "$output/preflight/events.jsonl"
-        "$SCRIPT_DIR/analyze-evidence.py" "$output/preflight/events.jsonl" "$output/emissions.tsv" "$wav" "$mode"
-        afplay "$output/preflight/$wav"
-        durable_append "$output/preflight-review.tsv" "$(date -u +%FT%TZ)	$mode	$wav	$(shasum -a 256 "$output/preflight/$wav" | awk '{print $1}')	$verdict"
-        find "$output/preflight" -type f \( -name '*.wav' -o -name '*.wav.part' \) -delete
+        preflight_dir="$output/preflight-$mode"; mkdir -p "$preflight_dir"
+        copy_device_file "no_backup/sticky-audio-poc/$session/$wav" "$preflight_dir/$wav"
+        while read -r event_name; do
+            [[ -n "$event_name" ]] && copy_device_file "no_backup/sticky-audio-poc/$session/$event_name" "$preflight_dir/$event_name"
+        done < <(device_manifest "$session" | awk '$3 ~ /^events-.*\.jsonl$/ {print $3}')
+        "$SCRIPT_DIR/analyze-evidence.py" "$preflight_dir" "$output/emissions.tsv" "$wav" "$mode"
+        afplay "$preflight_dir/$wav"
+        verdict="$(prompt_verdict)"
+        hash="$(shasum -a 256 "$preflight_dir/$wav" | awk '{print $1}')"
+        expected="CONFIRMED"; [[ "$mode" == negative ]] && expected="NOT_CONFIRMED"
+        result="FAILED"; [[ "$verdict" == "$expected" ]] && result="SUCCESS"
+        durable_append "$output/preflight-review.tsv" "$(date -u +%FT%TZ)	$mode	$wav	$hash	$verdict	$result"
+        find "$preflight_dir" -type f \( -name '*.wav' -o -name '*.wav.part' \) -delete
+        [[ "$result" == SUCCESS ]] || die "$mode preflight verdict must be $expected"
         ;;
     terminate-observe)
         output="${2:?managed trial directory required}"; mechanism="${3:?mechanism required}"; mode="${4:?positive or negative required}"
         assert_managed_root "$output"; [[ "$mode" == positive || "$mode" == negative ]] || die "invalid control mode"
+        awk -F '\t' -v mode="$mode" '$2 == mode && $6 == "SUCCESS" { found=1 } END { exit !found }' \
+            "$output/preflight-review.tsv" || die "successful $mode preflight is required"
         started="$(json_field startedDeviceNanos < "$output/trial-state.json")"; old_pid="$(json_field prePid < "$output/trial-state.json")"
         now="$(device_uptime_nanos)"; remaining=$(((started + 180000000000 - now) / 1000000000))
         ((remaining > 0)) || { durable_append "$output/result.tsv" "TERMINATION_NOT_ESTABLISHED	START_BUDGET_EXPIRED"; die "Start-origin death budget expired"; }
@@ -129,46 +182,41 @@ PY
             task-manager-stop) echo "Use the device Task Manager Stop UI now." ;;
             *) die "unsupported mechanism" ;;
         esac
+        command_post_pid="$(process_pid)"
+        durable_append "$output/termination.tsv" "commandTime=$(date -u +%FT%TZ)	mechanism=$mechanism	commandStatus=$status	oldPid=$old_pid	commandPostPid=$command_post_pid"
         deadline=$((SECONDS + remaining)); dead=0
         while ((SECONDS <= deadline)); do
             current="$(process_pid)"
             [[ " $current " != *" $old_pid "* ]] && { dead=1; break; }
             sleep 1
         done
-        durable_append "$output/termination.tsv" "commandTime=$(date -u +%FT%TZ)	mechanism=$mechanism	commandStatus=$status	oldPid=$old_pid	commandPostPid=$(process_pid)"
         ((dead == 1)) || { durable_append "$output/result.tsv" "TERMINATION_NOT_ESTABLISHED	OLD_PID_PRESENT"; die "old PID did not disappear"; }
+        capture_exit_info "$output" after-death "$old_pid"
+        durable_append "$output/termination.tsv" "observerReopenPid=NOT_USED_DUMPSYS"
 
         observation_start="$(python3 -c 'import time; print(time.monotonic_ns())')"; observation_deadline=$((SECONDS + 600))
-        last_poll=$SECONDS; next_emit=$SECONDS; service_restart=0; recorder_restart=0; finalized=0; replacement_pid=""
+        OBS_OUTPUT="$output"; OBS_SESSION="$(json_field sessionId < "$output/trial-state.json")"; OBS_OLD_PID="$old_pid"; OBS_MODE="$mode"
+        OBS_LAST_POLL=$SECONDS; OBS_NEXT_EMIT=$SECONDS; OBS_SERVICE_RESTART=0; OBS_RECORDER_RESTART=0; OBS_FINALIZED=0; OBS_REPLACEMENT_PID=""
         mkdir -p "$output/polls"
         while ((SECONDS <= observation_deadline)); do
-            now_seconds=$SECONDS; gap=$((now_seconds - last_poll))
-            ((gap <= 4)) || { durable_append "$output/result.tsv" "HOST_OBSERVATION_LOST	gap=$gap"; die "continuous observation was lost"; }
-            dump="$(service_dump 2>&1)" || { durable_append "$output/result.tsv" "HOST_OBSERVATION_LOST	adb"; die "service poll failed"; }
-            pid="$(process_pid)"
-            { date -u +%FT%TZ; echo "pid=$pid"; printf '%s\n' "$dump"; } >> "$output/polls/continuous.log"
-            if [[ "$dump" == *"$POC_SERVICE"* ]]; then service_restart=1; fi
-            if [[ -n "$pid" && "$pid" != "$old_pid" ]]; then replacement_pid="$pid"; fi
-            events="$(adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c "'cat no_backup/sticky-audio-poc/*/events-*.jsonl 2>/dev/null'" 2>/dev/null || true)"
-            if [[ -n "$replacement_pid" ]] && printf '%s\n' "$events" | grep -q "\"eventType\":\"RECORDER_STARTED\".*\"pid\":$replacement_pid"; then recorder_restart=1; fi
-            if [[ -n "$replacement_pid" ]] && printf '%s\n' "$events" | grep -q "\"eventType\":\"CHUNK_FINALIZED\".*\"pid\":$replacement_pid"; then finalized=1; fi
-            if [[ "$mode" == positive && $SECONDS -ge $next_emit ]]; then emit_signal "$output"; next_emit=$((SECONDS + PROTOCOL_EMISSION_INTERVAL_MS / 1000)); fi
-            last_poll=$SECONDS
+            poll_observation
             sleep 2
         done
-        if ((recorder_restart == 1 && finalized == 0)); then
+        recorder_before_deadline=$OBS_RECORDER_RESTART
+        if ((recorder_before_deadline == 1 && OBS_FINALIZED == 0)); then
             grace=$((SECONDS + 15))
             while ((SECONDS <= grace)); do
-                events="$(adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" sh -c "'cat no_backup/sticky-audio-poc/*/events-*.jsonl 2>/dev/null'" 2>/dev/null || true)"
-                printf '%s\n' "$events" | grep -q "\"eventType\":\"CHUNK_FINALIZED\".*\"pid\":$replacement_pid" && { finalized=1; break; }
-                sleep 1
+                poll_observation
+                ((OBS_FINALIZED == 1)) && break
+                sleep 2
             done
         fi
-        durable_append "$output/termination.tsv" "observationStartMonotonicNanos=$observation_start	replacementPid=$replacement_pid"
-        durable_append "$output/result.tsv" "OBSERVED	serviceRestart=$service_restart	recorderStarted=$recorder_restart	finalizedWav=$finalized	mode=$mode"
-        if ((service_restart == 0)); then outcome="SERVICE_NOT_OBSERVED_WITHIN_WINDOW"
-        elif ((recorder_restart == 0)); then outcome="SERVICE_RESTARTED_RECORDER_FAILED"
-        elif ((finalized == 0)); then outcome="AUDIO_EVIDENCE_NOT_FINALIZED"
+        capture_exit_info "$output" after-window "$old_pid"
+        durable_append "$output/termination.tsv" "observationStartMonotonicNanos=$observation_start	replacementPid=$OBS_REPLACEMENT_PID"
+        durable_append "$output/result.tsv" "OBSERVED	serviceRestart=$OBS_SERVICE_RESTART	recorderStarted=$OBS_RECORDER_RESTART	finalizedWav=$OBS_FINALIZED	mode=$mode"
+        if ((OBS_SERVICE_RESTART == 0)); then outcome="SERVICE_NOT_OBSERVED_WITHIN_WINDOW"
+        elif ((OBS_RECORDER_RESTART == 0)); then outcome="SERVICE_RESTARTED_RECORDER_FAILED"
+        elif ((OBS_FINALIZED == 0)); then outcome="AUDIO_EVIDENCE_NOT_FINALIZED"
         else outcome="RESTART_EVIDENCE_READY_FOR_REVIEW"
         fi
         durable_append "$output/result.tsv" "OUTCOME	$outcome"
@@ -207,19 +255,27 @@ PY
         adb -s "$ANDROID_SERIAL" shell run-as "$POC_PACKAGE" rm -r -- "no_backup/sticky-audio-poc/$session"
         ;;
     review)
-        output="${2:?managed trial directory required}"; wav="${3:?managed WAV required}"; mode="${4:?positive or negative required}"; verdict="${5:?verdict required}"
+        output="${2:?managed trial directory required}"; wav="${3:?managed WAV required}"; mode="${4:?positive or negative required}"
         assert_managed_root "$output"; canonical_wav="$(cd "$(dirname "$wav")" && pwd -P)/$(basename "$wav")"
-        [[ "$verdict" == CONFIRMED || "$verdict" == NOT_CONFIRMED || "$verdict" == AMBIGUOUS ]] || die "invalid verdict"
         [[ "$canonical_wav" == "$output/device/"* && "$canonical_wav" == *.wav ]] || die "WAV is outside managed capture root"
-        events_file="$output/review-events.jsonl"; find "$output/device" -name 'events-*.jsonl' -exec cat {} + > "$events_file"
-        "$SCRIPT_DIR/analyze-evidence.py" "$events_file" "$output/emissions.tsv" "$(basename "$wav")" "$mode"
+        session="$(json_field sessionId < "$output/trial-state.json")"
+        "$SCRIPT_DIR/analyze-evidence.py" "$output/device/$session" "$output/emissions.tsv" "$(basename "$wav")" "$mode"
         afplay "$canonical_wav"
+        verdict="$(prompt_verdict)"
         durable_append "$output/human-review.tsv" "$(date -u +%FT%TZ)	$mode	$(basename "$wav")	$(shasum -a 256 "$canonical_wav" | awk '{print $1}')	$verdict"
-        case "$verdict" in
-            CONFIRMED) outcome="SERVICE_RESTARTED_SIGNAL_CONFIRMED" ;;
-            NOT_CONFIRMED) outcome="SERVICE_RESTARTED_SIGNAL_NOT_CONFIRMED" ;;
-            AMBIGUOUS) outcome="SIGNAL_REVIEW_AMBIGUOUS" ;;
-        esac
+        if [[ "$mode" == negative ]]; then
+            case "$verdict" in
+                NOT_CONFIRMED) outcome="NEGATIVE_CONTROL_PASSED" ;;
+                CONFIRMED) outcome="NEGATIVE_CONTROL_FAILED_SIGNAL_PRESENT" ;;
+                AMBIGUOUS) outcome="NEGATIVE_CONTROL_AMBIGUOUS" ;;
+            esac
+        else
+            case "$verdict" in
+                CONFIRMED) outcome="SERVICE_RESTARTED_SIGNAL_CONFIRMED" ;;
+                NOT_CONFIRMED) outcome="SERVICE_RESTARTED_SIGNAL_NOT_CONFIRMED" ;;
+                AMBIGUOUS) outcome="SIGNAL_REVIEW_AMBIGUOUS" ;;
+            esac
+        fi
         durable_append "$output/result.tsv" "REVIEW_OUTCOME	$outcome"
         find "$output/device" -type f \( -name '*.wav' -o -name '*.wav.part' \) -delete
         [[ -z "$(find "$output/device" -type f \( -name '*.wav' -o -name '*.wav.part' \) -print -quit)" ]] || die "raw WAV deletion failed"

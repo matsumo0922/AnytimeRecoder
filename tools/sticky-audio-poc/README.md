@@ -29,7 +29,7 @@ trial_root="$(tools/sticky-audio-poc/trial.sh prepare)"
 tools/sticky-audio-poc/trial.sh launch "$trial_root"
 # 表示中の Start を押す
 tools/sticky-audio-poc/trial.sh baseline "$trial_root"
-tools/sticky-audio-poc/trial.sh preflight "$trial_root" positive CONFIRMED
+tools/sticky-audio-poc/trial.sh preflight "$trial_root" positive
 tools/sticky-audio-poc/trial.sh terminate-observe "$trial_root" crash positive
 ```
 
@@ -39,19 +39,19 @@ tools/sticky-audio-poc/trial.sh terminate-observe "$trial_root" crash positive
 
 ## Signal review と negative control
 
-終了操作前に finalized WAV のパターンを人間が確認し、positive preflight とします。negative control では同じ interval に信号を再生せず、対応 WAV に固定パターンがないことを確認します。emission ごとに host UTC / monotonic time、device clock 対応の前後値と uncertainty を trial record に残します。`AUDIO_TIMESTAMP` の `TIMEBASE_BOOTTIME` anchor が欠落・不連続・範囲外なら、人間が音を聞けても timed signal recovery の根拠にしません。
+終了操作前に finalized WAV のパターンを人間が確認し、positive preflight とします。negative control では同じ interval に信号を再生せず、対応 WAV に固定パターンがないことを確認します。tool は `afplay` 完了後に verdict を入力させ、positive は `CONFIRMED`、negative は `NOT_CONFIRMED` の記録がなければ終了観測へ進みません。negative の不検出は product failure ではなく control 成功です。emission ごとに host UTC / monotonic time、device clock 対応の前後値と uncertainty を trial record に残します。PCM chunk の frame range は recorder start 起点の delivered-frame cursor で記録し、`AUDIO_TIMESTAMP` の `TIMEBASE_BOOTTIME` anchor は read 境界と同一視せず独立に単調性を検証します。anchor が欠落・不連続なら、人間が音を聞けても timed signal recovery の根拠にしません。
 
-回収は app-generated UUID だけを受け付け、`adb exec-out run-as` から tool-created marker を持つ mode 0700 の canonical private host temp directory に直接展開します。全 git worktree と backup 対象 path は拒否します。JSONL が torn または不正なら trial を無効にします。正常 Stop、Service / pending restart 不在、`active=false`、2回の file snapshot 安定、name / size / hash が一致する final pull の後だけ exact device session を削除します。
+回収は app-generated UUID だけを受け付け、`adb exec-out run-as` から tool-created marker を持つ mode 0700 の canonical private host temp directory に直接展開します。全 git worktree と backup 対象 path は拒否します。process別JSONLの改行されていない不完全な最終行だけを無視し、非最終行や改行済みの不正JSONはtrialを無効にします。正常 Stop、Service / pending restart 不在、`active=false`、2回の file snapshot 安定、name / size / hash が一致する final pull の後だけ exact device session を削除します。
 
 ```bash
 # 通知または表示中の Activity で Stop を押す
 tools/sticky-audio-poc/trial.sh record-stop "$trial_root"
 tools/sticky-audio-poc/trial.sh pull "$trial_root"
 tools/sticky-audio-poc/trial.sh cleanup "$trial_root"
-tools/sticky-audio-poc/trial.sh review "$trial_root" "$trial_root/device/<session-uuid>/<chunk>.wav" positive CONFIRMED
+tools/sticky-audio-poc/trial.sh review "$trial_root" "$trial_root/device/<session-uuid>/<chunk>.wav" positive
 ```
 
-review verdict は `CONFIRMED`、`NOT_CONFIRMED`、`AMBIGUOUS` のいずれかです。`afplay` で managed WAV を直接再生し、verdict、signal ID、WAV name、review time、SHA-256 を同期記録した直後にその raw WAV を削除します。手動 copy、移動、media library / editor import、cloud sync は行いません。親 Issue へ sanitized result を転記した後、残る private trial directory も明示削除します。
+review verdict は `CONFIRMED`、`NOT_CONFIRMED`、`AMBIGUOUS` のいずれかです。exact device sessionを検証後に削除してもhost copyは保持されるため、そのhost copyを `afplay` で再生してから対話入力を受け付けます。verdict、signal ID、WAV name、review time、SHA-256 を同期記録した直後にmanaged raw WAVをすべて削除します。手動 copy、移動、media library / editor import、cloud sync は行いません。親 Issue へ sanitized result を転記した後、残る private trial directoryも明示削除します。
 
 ## Result table template
 

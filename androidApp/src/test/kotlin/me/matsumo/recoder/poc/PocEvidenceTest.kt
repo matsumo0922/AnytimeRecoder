@@ -46,15 +46,22 @@ class PocEvidenceTest {
     }
 
     @Test
-    fun readRangeUsesAudioTimestampAndRejectsDiscontinuity() {
-        val available = readFrameRange(3_200, FrameAnchor(3_200, 2_000_000_000), 1_600)
-        assertEquals("AVAILABLE", available.mappingStatus)
-        assertEquals(1_600, available.firstFramePosition)
-        assertEquals(2_000_000_000, available.captureEndNanos)
+    fun timestampAnchorsAreValidatedWithoutAssumingReadBoundaries() {
+        val tracker = TimestampAnchorTracker()
+        tracker.observe(FrameAnchor(800, 2_000_000_000))
+        tracker.observe(FrameAnchor(800, 2_000_000_000))
+        tracker.observe(FrameAnchor(2_400, 2_100_000_000))
+        assertEquals("AVAILABLE", tracker.status)
+        assertEquals(2_400, tracker.latest?.framePosition)
 
-        val discontinuous = readFrameRange(3_200, FrameAnchor(4_000, 3_000_000_000), 1_600)
-        assertEquals("DISCONTINUOUS", discontinuous.mappingStatus)
-        assertEquals(null, discontinuous.captureStartNanos)
+        tracker.observe(FrameAnchor(2_399, 2_200_000_000))
+        assertEquals("DISCONTINUOUS", tracker.status)
+        assertEquals(2_400, tracker.latest?.framePosition)
+    }
+
+    @Test
+    fun deliveredFrameCursorUsesReadBytesInsteadOfTimestampPosition() {
+        assertEquals(10_100L..10_299L, deliveredFrameRange(10_000, 200, 400))
     }
 
     @Test

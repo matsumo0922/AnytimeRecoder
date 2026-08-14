@@ -11,25 +11,38 @@ def fail(message: str) -> None:
 
 
 if len(sys.argv) != 5:
-    fail("usage: analyze-evidence.py EVENTS EMISSIONS WAV positive|negative")
+    fail("usage: analyze-evidence.py EVENTS_DIR EMISSIONS WAV positive|negative")
 
 events_path, emissions_path, wav_name, mode = sys.argv[1:]
 if mode not in ("positive", "negative"):
     fail("invalid control mode")
 
 matches = []
-for line in pathlib.Path(events_path).read_text().splitlines():
-    try:
-        event = json.loads(line)
-    except json.JSONDecodeError:
-        fail("torn or invalid JSONL event")
-    if event.get("eventType") == "CHUNK_FINALIZED" and event.get("name") == wav_name:
-        matches.append(event)
+event_files = sorted(pathlib.Path(events_path).glob("events-*.jsonl"))
+if not event_files:
+    fail("per-process event files are missing")
+for event_file in event_files:
+    content = event_file.read_text()
+    lines = content.splitlines()
+    for index, line in enumerate(lines):
+        if not line:
+            fail(f"empty JSONL line: {event_file.name}")
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            is_incomplete_tail = index == len(lines) - 1 and not content.endswith("\n")
+            if is_incomplete_tail:
+                continue
+            fail(f"invalid non-final JSONL line: {event_file.name}")
+        if event.get("eventType") == "CHUNK_FINALIZED" and event.get("name") == wav_name:
+            matches.append(event)
 if len(matches) != 1:
     fail("finalized WAV event is missing or ambiguous")
 event = matches[0]
 if event.get("mappingStatus") != "AVAILABLE":
     fail("capture timestamp evidence is unavailable or discontinuous")
+if event.get("frameAxis") != "DELIVERED_PCM_SINCE_RECORDER_START":
+    fail("capture frame axis is missing or unsupported")
 try:
     capture_start = int(event["captureStartNanos"])
     capture_end = int(event["captureEndNanos"])

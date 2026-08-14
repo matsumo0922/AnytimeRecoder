@@ -20,12 +20,18 @@ expect_failure bash -c '. "$1/lib.sh"; assert_managed_root "$2"' _ "$SCRIPT_DIR"
 signal="$test_root/signal.wav"
 "$SCRIPT_DIR/generate-signal.py" "$signal"
 [[ "$(shasum -a 256 "$signal" | awk '{print $1}')" == f78463d4837a8fff066c05398a344e1897b5a62e3cb7e8780730d5488790dd82 ]]
-cat > "$test_root/events.jsonl" <<'EOF'
-{"eventType":"CHUNK_FINALIZED","name":"chunk.wav","mappingStatus":"AVAILABLE","firstFramePosition":0,"lastFramePositionExclusive":16000,"captureStartNanos":1000000000,"captureEndNanos":2000000000}
+events_dir="$test_root/events"; mkdir "$events_dir"
+cat > "$events_dir/events-main.jsonl" <<'EOF'
+{"eventType":"CHUNK_FINALIZED","name":"chunk.wav","mappingStatus":"AVAILABLE","frameAxis":"DELIVERED_PCM_SINCE_RECORDER_START","firstFramePosition":0,"lastFramePositionExclusive":16000,"captureStartNanos":1000000000,"captureEndNanos":2000000000}
 EOF
+printf '{"eventType":"OLD_PROCESS"}\n{"eventType":' > "$events_dir/events-old-torn.jsonl"
 printf '1\t2\t1200000000\t1300000000\tsignal\n' > "$test_root/emissions.tsv"
-"$SCRIPT_DIR/analyze-evidence.py" "$test_root/events.jsonl" "$test_root/emissions.tsv" chunk.wav positive >/dev/null
-expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$test_root/events.jsonl" "$test_root/emissions.tsv" chunk.wav negative
-sed 's/AVAILABLE/DISCONTINUOUS/' "$test_root/events.jsonl" > "$test_root/discontinuous.jsonl"
-expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$test_root/discontinuous.jsonl" "$test_root/emissions.tsv" chunk.wav positive
+"$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive >/dev/null
+expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav negative
+printf '{broken}\n{"eventType":"VALID"}\n' > "$events_dir/events-invalid-middle.jsonl"
+expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive
+rm "$events_dir/events-invalid-middle.jsonl"
+sed 's/AVAILABLE/DISCONTINUOUS/' "$events_dir/events-main.jsonl" > "$events_dir/events-discontinuous.jsonl"
+rm "$events_dir/events-main.jsonl"
+expect_failure "$SCRIPT_DIR/analyze-evidence.py" "$events_dir" "$test_root/emissions.tsv" chunk.wav positive
 echo "host self-tests passed"

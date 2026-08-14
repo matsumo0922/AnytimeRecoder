@@ -19,43 +19,45 @@ internal const val MAX_PCM_BYTES = SAMPLE_RATE * BYTES_PER_FRAME * MAX_CAPTURE_S
 /** AudioTimestamp anchor を端末の単調時刻へ写像する。 */
 internal data class FrameAnchor(val framePosition: Long, val bootNanos: Long)
 
-internal fun mapFrameToBootNanos(frame: Long, anchor: FrameAnchor): Long? {
+internal fun mapFrameToBootNanos(frame: Long, anchor: FrameAnchor): Long {
     val deltaFrames = frame - anchor.framePosition
     return anchor.bootNanos + deltaFrames * 1_000_000_000L / SAMPLE_RATE
 }
 
-/** 1 回の AudioRecord read を実測 AudioTimestamp に結び付けた範囲。 */
-internal data class ReadFrameRange(
-    val firstFramePosition: Long?,
-    val lastFramePositionExclusive: Long?,
-    val captureStartNanos: Long?,
-    val captureEndNanos: Long?,
-    val mappingStatus: String,
-)
+/** AudioTimestamp の実 anchor を read size と独立に検証する。 */
+internal class TimestampAnchorTracker {
+    var latest: FrameAnchor? = null
+        private set
+    var status = "UNAVAILABLE"
+        private set
 
-internal fun readFrameRange(
-    bytesRead: Int,
-    timestamp: FrameAnchor?,
-    previousLastFrameExclusive: Long?,
-): ReadFrameRange {
-    require(bytesRead >= 0 && bytesRead % BYTES_PER_FRAME == 0)
-    if (timestamp == null) return unavailableRange("UNAVAILABLE")
-    val frameCount = bytesRead / BYTES_PER_FRAME
-    val firstFrame = timestamp.framePosition - frameCount
-    val continuous = firstFrame >= 0 &&
-        (previousLastFrameExclusive == null || previousLastFrameExclusive == firstFrame)
-    if (!continuous) return unavailableRange("DISCONTINUOUS")
-
-    return ReadFrameRange(
-        firstFramePosition = firstFrame,
-        lastFramePositionExclusive = timestamp.framePosition,
-        captureStartNanos = mapFrameToBootNanos(firstFrame, timestamp),
-        captureEndNanos = timestamp.bootNanos,
-        mappingStatus = "AVAILABLE",
-    )
+    fun observe(anchor: FrameAnchor) {
+        val previous = latest
+        val validValues = anchor.framePosition >= 0 && anchor.bootNanos >= 0
+        val sameAnchor = previous != null &&
+            anchor.framePosition == previous.framePosition && anchor.bootNanos == previous.bootNanos
+        val bothAdvance = previous != null &&
+            anchor.framePosition > previous.framePosition && anchor.bootNanos > previous.bootNanos
+        val monotonic = validValues && (previous == null || sameAnchor || bothAdvance)
+        if (!monotonic) {
+            status = "DISCONTINUOUS"
+            return
+        }
+        latest = anchor
+        if (status != "DISCONTINUOUS") status = "AVAILABLE"
+    }
 }
 
-private fun unavailableRange(status: String) = ReadFrameRange(null, null, null, null, status)
+internal fun deliveredFrameRange(
+    readFirstFrame: Long,
+    byteOffset: Int,
+    byteCount: Int,
+): LongRange {
+    require(readFirstFrame >= 0 && byteOffset >= 0 && byteCount > 0)
+    require(byteOffset % BYTES_PER_FRAME == 0 && byteCount % BYTES_PER_FRAME == 0)
+    val first = readFirstFrame + byteOffset / BYTES_PER_FRAME
+    return first until first + byteCount / BYTES_PER_FRAME
+}
 
 internal fun eventFileName(
     pid: Int,
@@ -141,6 +143,7 @@ internal class PocEventWriter(
     private val protocolHash: String,
     private val bootCount: Int,
 ) {
+    private var closed = false
     private val processStartNanos = SystemClock.elapsedRealtimeNanos()
     private val processInstanceId = UUID.randomUUID().toString()
     private val output = FileOutputStream(
@@ -154,6 +157,7 @@ internal class PocEventWriter(
         critical: Boolean = false,
         fields: Map<String, Any?> = emptyMap(),
     ) {
+        if (closed) return
         val event = JSONObject(fields).apply {
             put("schemaVersion", 1)
             put("sessionId", sessionId)
@@ -173,8 +177,12 @@ internal class PocEventWriter(
         fields = mapOf("framePosition" to timestamp.framePosition, "nanoTime" to timestamp.nanoTime),
     )
 
+    @Synchronized
     fun close() = runCatching {
-        output.fd.sync()
-        output.close()
+        if (!closed) {
+            closed = true
+            output.fd.sync()
+            output.close()
+        }
     }
 }
